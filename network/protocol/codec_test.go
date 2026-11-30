@@ -15,7 +15,7 @@ import (
 
 func TestWireGolden(t *testing.T) {
 	key := bytes.Repeat([]byte{0x42}, 32)
-	p := Packet{Kind: Poll, Sequence: 0x0102030405060708, TickMS: 0x1112131415161718, Payload: json.RawMessage(`{}`)}
+	p := Packet{Kind: Poll, Sequence: 0x0102030405060708, TickMS: 0x1112131415161718, Payload: json.RawMessage(`{"auto_epoch":null}`)}
 	for i := range p.Session {
 		p.Session[i] = byte(i)
 	}
@@ -23,17 +23,17 @@ func TestWireGolden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "4454524704030807060504030201000102030405060708090a0b0c0d0e0f181716151413121102007b7d"
-	if hex.EncodeToString(raw[:42]) != want {
-		t.Fatalf("header/payload golden mismatch: %x", raw[:42])
+	want := "4454524705030807060504030201000102030405060708090a0b0c0d0e0f181716151413121113007b226175746f5f65706f6368223a6e756c6c7d"
+	if hex.EncodeToString(raw[:59]) != want {
+		t.Fatalf("header/payload golden mismatch: %x", raw[:59])
 	}
 	mac := hmac.New(sha256.New, key)
 	header, _ := hex.DecodeString(want)
 	mac.Write(header)
-	if hex.EncodeToString(raw[42:]) != "e98e4ca21b634984501791097b31bbb4b737e428945305791810550fac481857" {
+	if hex.EncodeToString(raw[59:]) != "0f6e82675a9beae59eac071d7fbb75e57a9ba9a1b715df85c11617e1603f6ab6" {
 		t.Fatal("HMAC golden mismatch")
 	}
-	if !bytes.Equal(mac.Sum(nil), raw[42:]) {
+	if !bytes.Equal(mac.Sum(nil), raw[59:]) {
 		t.Fatal("tag mismatch")
 	}
 	got, err := Unmarshal(key, raw)
@@ -41,7 +41,7 @@ func TestWireGolden(t *testing.T) {
 		t.Fatal("round trip mismatch", err)
 	}
 	raw[40] = 'x'
-	if string(got.Payload) != "{}" {
+	if string(got.Payload) != `{"auto_epoch":null}` {
 		t.Fatal("payload aliases input")
 	}
 }
@@ -56,7 +56,7 @@ func TestPacketRejections(t *testing.T) {
 			t.Fatalf("tamper byte %d accepted", i)
 		}
 	}
-	for _, raw := range [][]byte{nil, good[:71], append(bytes.Clone(good), 0), make([]byte, 1201)} {
+	for _, raw := range [][]byte{nil, good[:71], append(bytes.Clone(good), 0), make([]byte, MaxDatagram+1)} {
 		if _, err := Unmarshal(key, raw); err == nil {
 			t.Fatal("invalid length accepted")
 		}
@@ -69,7 +69,7 @@ func TestPacketRejections(t *testing.T) {
 			t.Fatal("bad key accepted")
 		}
 	}
-	for _, kind := range []Kind{0, 11, 255} {
+	for _, kind := range []Kind{0, 13, 255} {
 		p.Kind = kind
 		if _, err := Marshal(key, p); err == nil {
 			t.Fatal("bad kind accepted")
@@ -242,13 +242,15 @@ func TestTypedPresenceAndShape(t *testing.T) {
 			t.Fatal("valid nullable shape rejected")
 		}
 	}
-	var empty struct{}
-	if DecodeJSON([]byte(`{}`), &empty) != nil {
-		t.Fatal("empty poll rejected")
+	var poll PollPayload
+	if DecodeJSON([]byte(`{"auto_epoch":null}`), &poll) != nil || poll.AutoEpoch != nil ||
+		DecodeJSON([]byte(`{"auto_epoch":4}`), &poll) != nil || poll.AutoEpoch == nil || *poll.AutoEpoch != 4 ||
+		DecodeJSON([]byte(`{}`), &poll) == nil {
+		t.Fatal("incorrect typed poll semantics")
 	}
 }
 
-func TestV4RequiresPauseFieldsAndRejectsV3(t *testing.T) {
+func TestV5RequiresPauseFieldsAndRejectsV4(t *testing.T) {
 	for _, value := range []any{Receipt{BenchOnly: true}, Telemetry{BenchOnly: true}} {
 		raw, err := JSON(value)
 		if err != nil {
@@ -276,11 +278,11 @@ func TestV4RequiresPauseFieldsAndRejectsV3(t *testing.T) {
 	}
 	key := bytes.Repeat([]byte{42}, 32)
 	wire, _ := Marshal(key, Packet{Kind: Poll, Payload: json.RawMessage(`{}`)})
-	wire[4] = 3
+	wire[4] = 4
 	mac := hmac.New(sha256.New, key)
 	mac.Write(wire[:len(wire)-TagSize])
 	copy(wire[len(wire)-TagSize:], mac.Sum(nil))
 	if _, err := Unmarshal(key, wire); err == nil {
-		t.Fatal("authenticated v3 peer accepted")
+		t.Fatal("authenticated v4 peer accepted")
 	}
 }

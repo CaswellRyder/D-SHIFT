@@ -1,13 +1,13 @@
-// Package protocol defines the isolated Go version-4 recording link.
+// Package protocol defines the authenticated Go ground link.
 package protocol
 
 import "encoding/json"
 
 const (
-	Version                 = 4
+	Version                 = 5
 	HeaderSize              = 40
 	TagSize                 = 32
-	MaxDatagram             = 1200
+	MaxDatagram             = 1440 // Leave room for UDP and IPv6 on a 1500-byte link.
 	MaxPayload              = MaxDatagram - HeaderSize - TagSize
 	MaxSequence      uint64 = 1<<63 - 1
 	FreshMS          uint64 = 300
@@ -28,6 +28,8 @@ const (
 	MissionAck
 	Safety
 	SafetyAck
+	Mode
+	ModeAck
 )
 
 type SessionID [16]byte
@@ -58,6 +60,13 @@ type SafetyPayload struct {
 	Action string `json:"action"`
 	Epoch  uint64 `json:"epoch"`
 }
+type PollPayload struct {
+	AutoEpoch *uint64 `json:"auto_epoch"`
+}
+type ModePayload struct {
+	Mode  string `json:"mode"`
+	Epoch uint64 `json:"epoch"`
+}
 type ManualPayload struct {
 	Epoch   uint64  `json:"epoch,omitempty"`
 	Forward float64 `json:"forward"`
@@ -65,6 +74,7 @@ type ManualPayload struct {
 	Up      float64 `json:"up"`
 	Yaw     float64 `json:"yaw"`
 	Hold    bool    `json:"hold"`
+	ArmHold bool    `json:"arm_hold,omitempty"`
 }
 type MissionPayload struct {
 	Epoch uint64 `json:"epoch,omitempty"`
@@ -72,6 +82,7 @@ type MissionPayload struct {
 	Args  string `json:"args"`
 }
 type Receipt struct {
+	Mode        string `json:"mode,omitempty"`
 	BenchPaused bool   `json:"bench_paused"`
 	Epoch       uint64 `json:"epoch"`
 	BenchEstop  bool   `json:"bench_estop"`
@@ -112,6 +123,7 @@ type Vision struct {
 	Phase           *string  `json:"phase"`
 	GoalColor       *string  `json:"goal"`
 	Intent          *string  `json:"intent"`
+	Fan             *bool    `json:"fan,omitempty"`
 	Target          *Target  `json:"target"`
 	Avoid           *Target  `json:"avoid"`
 	FPS             *float64 `json:"fps"`
@@ -120,7 +132,36 @@ type Vision struct {
 	RangeQualified  bool     `json:"range_qualified"`
 	Error           string   `json:"error,omitempty"`
 }
+type ESPStatus struct {
+	Connected        bool     `json:"connected"`
+	AgeMS            uint64   `json:"age_ms"`
+	Mode             string   `json:"mode"`
+	Owner            string   `json:"owner"`
+	Armed            bool     `json:"armed"`
+	Failsafe         bool     `json:"failsafe"`
+	EstopLatched     bool     `json:"estop_latched"`
+	ManualFresh      bool     `json:"manual_fresh"`
+	VisionFresh      bool     `json:"vision_fresh"`
+	FanActive        bool     `json:"fan_active"`
+	PhysicalEnable   bool     `json:"physical_enable"`
+	NeedsSwitchCycle bool     `json:"needs_switch_cycle"`
+	E1AgeMS          *uint16  `json:"e1_age_ms"`
+	E2AgeMS          *uint16  `json:"e2_age_ms"`
+	LastE1Seq        uint16   `json:"last_e1_seq"`
+	LastE2Seq        uint16   `json:"last_e2_seq"`
+	AckMagic         string   `json:"ack_magic"`
+	AckSeq           uint16   `json:"ack_seq"`
+	AckResult        string   `json:"ack_result"`
+	RejectReason     string   `json:"reject_reason"`
+	BatteryV         *float64 `json:"battery_v"`
+	BusErrors        uint64   `json:"bus_errors"`
+	LastError        string   `json:"last_error"`
+}
 type Telemetry struct {
+	Mode             string        `json:"mode"`
+	AutoActive       bool          `json:"auto_active"`
+	ESPConnected     bool          `json:"esp_connected"`
+	ESPStatus        *ESPStatus    `json:"esp_status"`
 	BenchPaused      bool          `json:"bench_paused"`
 	BenchEstop       bool          `json:"bench_estop"`
 	ControlEpoch     uint64        `json:"control_epoch"`

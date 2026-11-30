@@ -26,6 +26,7 @@ type fakePi struct {
 	nonceWrong bool
 	delay      time.Duration
 	requests   []protocol.Packet
+	esp        *protocol.ESPStatus
 }
 
 func fake(t *testing.T) *fakePi {
@@ -56,7 +57,7 @@ func (f *fakePi) serve() {
 		f.mu.Lock()
 		f.requests = append(f.requests, p)
 		drop, wrong, nonceWrong, delay := f.drop, f.wrong, f.nonceWrong, f.delay
-		ackSafety := f.ackSafety
+		ackSafety, esp := f.ackSafety, f.esp
 		if p.Kind == protocol.Mission {
 			f.missions++
 		}
@@ -76,7 +77,7 @@ func (f *fakePi) serve() {
 			r.Payload, _ = protocol.JSON(protocol.WelcomePayload{Nonce: h.Nonce, BenchOnly: true})
 		case protocol.Poll:
 			r.Kind = protocol.TelemetryReply
-			r.Payload, _ = protocol.JSON(protocol.Telemetry{BenchOnly: true, JournalOK: true, BenchEstop: estop, BenchPaused: paused, ControlEpoch: epoch})
+			r.Payload, _ = protocol.JSON(protocol.Telemetry{Mode: "manual", BenchOnly: esp == nil, ESPConnected: esp != nil, ESPStatus: esp, JournalOK: true, BenchEstop: estop, BenchPaused: paused, ControlEpoch: epoch})
 		case protocol.Safety:
 			if !ackSafety {
 				continue
@@ -92,6 +93,7 @@ func (f *fakePi) serve() {
 			}
 			if safety.Action == "reset" {
 				estop = false
+				paused = true
 			}
 			if safety.Action == "resume" {
 				paused = false
@@ -237,7 +239,7 @@ func TestNonceAndLateReply(t *testing.T) {
 		})
 	}
 }
-func TestTickAnchorOriginalSend(t *testing.T) {
+func TestTickAdvancesFromReplyReceiveTime(t *testing.T) {
 	f := fake(t)
 	c := client(t, f)
 	if c.Poll(context.Background()) != nil {
@@ -246,16 +248,19 @@ func TestTickAnchorOriginalSend(t *testing.T) {
 	f.mu.Lock()
 	f.delay = 100 * time.Millisecond
 	f.mu.Unlock()
-	before := time.Now()
+	c.transportMu.Lock()
 	c.mu.Lock()
 	e := c.poll(context.Background())
-	anchor := c.anchor
+	replyAt := c.replyAt
+	sentAt := c.telemetryAt
+	packet, err := c.packet(protocol.Poll, protocol.PollPayload{})
 	c.mu.Unlock()
-	if e != nil {
-		t.Fatal(e)
+	c.transportMu.Unlock()
+	if e != nil || err != nil {
+		t.Fatal("poll", e, err)
 	}
-	if anchor.Sub(before) > 50*time.Millisecond || time.Since(anchor) < 90*time.Millisecond {
-		t.Fatal("tick anchored at receipt")
+	if replyAt.Sub(sentAt) < 90*time.Millisecond || packet.TickMS < 100 || packet.TickMS >= 190 {
+		t.Fatal("outgoing tick included the previous request latency", packet.TickMS, replyAt.Sub(sentAt))
 	}
 }
 func TestAPIProtection(t *testing.T) {
@@ -342,7 +347,7 @@ func TestCachedGeometryExpiresFromTelemetryRequestTime(t *testing.T) {
 	c.received = time.Now()
 	// A command acknowledgement can refresh the tick anchor, but cannot make
 	// an older telemetry snapshot younger.
-	c.anchor = time.Now()
+	c.replyAt = time.Now()
 	c.mu.Unlock()
 	s := c.State()
 	if !s.Connected || s.Telemetry == nil {
@@ -445,7 +450,20 @@ func TestSafetyInterruptsReconnectRatherThanWaitingForItsBudget(t *testing.T) {
 	defer c.Close()
 	poll := make(chan error, 1)
 	go func() { poll <- c.Poll(context.Background()) }()
-	time.Sleep(20 * time.Millisecond)
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := conn.ReadFromUDP(make([]byte, protocol.MaxDatagram)); err != nil {
+		t.Fatal("reconnect did not start", err)
+	}
+	state := make(chan State, 1)
+	go func() { state <- c.State() }()
+	select {
+	case s := <-state:
+		if s.Connected {
+			t.Fatal("unresponsive Pi reported connected")
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("State blocked behind the reconnect")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	safety := make(chan error, 1)
@@ -691,5 +709,97 @@ func TestEstopSupersedingPausePreservesPauseAfterReset(t *testing.T) {
 	state := c.State()
 	if !state.Telemetry.BenchPaused || state.Telemetry.BenchEstop || !state.InputInhibited {
 		t.Fatal("receiver did not preserve pause", state)
+	}
+}
+
+func TestAuthenticatedESPStatusAndStaleFallback(t *testing.T) {
+	f := fake(t)
+	f.mu.Lock()
+	f.esp = &protocol.ESPStatus{Connected: true, AgeMS: 112, Mode: "manual", Owner: "remote_manual",
+		Armed: true, AckMagic: "E1", AckSeq: 29, AckResult: "APPLIED", E1AgeMS: new(uint16)}
+	f.mu.Unlock()
+	c := client(t, f)
+	if err := c.Poll(context.Background()); err != nil {
+		t.Fatal("valid connected telemetry rejected", err)
+	}
+	s := c.State()
+	if !s.ESPConnected || s.BenchOnly || s.ESPStatus == nil || !s.ESPStatus.Armed ||
+		s.ControllerActual == nil || *s.ControllerActual != "manual" || s.Telemetry == nil ||
+		!s.Telemetry.ESPConnected || s.Applied || s.Telemetry.Applied {
+		t.Fatalf("controller truth lost: %+v", s)
+	}
+	c.mu.Lock()
+	c.telemetryAt = time.Now().Add(-300 * time.Millisecond)
+	c.mu.Unlock()
+	if s = c.State(); !s.ESPConnected {
+		t.Fatal("controller status aged from the request", s)
+	}
+	c.mu.Lock()
+	c.received = time.Now().Add(-650 * time.Millisecond)
+	c.mu.Unlock()
+	s = c.State()
+	if !s.Connected || s.ESPConnected || !s.BenchOnly || s.ESPStatus != nil || s.ControllerActual != nil ||
+		s.Telemetry == nil || s.Telemetry.ESPConnected || s.Telemetry.ControllerStatus != "disconnected" {
+		t.Fatalf("stale controller status reported as current: %+v", s)
+	}
+	f.mu.Lock()
+	f.esp = nil
+	f.mu.Unlock()
+	if err := c.Poll(context.Background()); err != nil || c.State().ESPConnected || !c.State().BenchOnly {
+		t.Fatal("valid disconnected telemetry rejected", err)
+	}
+}
+
+func TestControllerOnlyEstopCanUseHTTPReset(t *testing.T) {
+	f := fake(t)
+	f.mu.Lock()
+	f.ackSafety = true
+	f.esp = &protocol.ESPStatus{Connected: true, Mode: "estop", EstopLatched: true}
+	f.mu.Unlock()
+	c := client(t, f)
+	if err := c.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	state := c.State()
+	if !state.EstopRequested || !state.InputInhibited || state.EstopStatus != "confirmed" ||
+		state.Telemetry == nil || state.Telemetry.BenchEstop {
+		t.Fatal("controller-only latch did not reach the operator state", state)
+	}
+	handler := Handler(c, "127.0.0.1:8782")
+	post := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "http://127.0.0.1:8782"+path, strings.NewReader("{}"))
+		r.Header.Set("X-DTR-Request", "1")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-DTR-Control-Generation", c.State().InputGeneration)
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, r)
+		return out
+	}
+	if out := post("/api/resume"); out.Code != 409 {
+		t.Fatal("Resume bypassed the controller latch", out.Code, out.Body)
+	}
+	if out := post("/api/estop/reset"); out.Code != 200 || !c.State().PauseRequested {
+		t.Fatal("controller-only Reset did not leave Pause latched", out.Code, out.Body)
+	}
+	f.mu.Lock()
+	f.esp = &protocol.ESPStatus{Connected: true, Mode: "pause"}
+	var actions []string
+	for _, req := range f.requests {
+		if req.Kind == protocol.Safety {
+			var payload protocol.SafetyPayload
+			if protocol.DecodeJSON(req.Payload, &payload) == nil {
+				actions = append(actions, payload.Action)
+			}
+		}
+	}
+	f.mu.Unlock()
+	if strings.Join(actions, ",") != "reset" {
+		t.Fatal("unexpected safety requests", actions)
+	}
+	if err := c.Poll(context.Background()); err != nil || c.State().EstopRequested {
+		t.Fatal("controller reset was not reflected in state", err)
+	}
+	if out := post("/api/resume"); out.Code != 200 || c.State().PauseRequested {
+		t.Fatal("separate Resume failed after controller reset", out.Code, out.Body)
 	}
 }

@@ -1,0 +1,130 @@
+# DTR ESP32-S3 flight driver: integration
+
+Replaces `esp32_manual_motors` once bench-verified. Wire contract: I2C v2, 24-byte
+E1/E2 (Pi -> ESP) and E3 (ESP -> Pi), slave 0x42, 100 kHz, little endian, CRC-8
+(poly 0x07, init 0x00) over bytes 0..22.
+
+## Wiring (same harness as `esp32_manual_motors`; the team must verify it)
+
+| Signal | XIAO pin | GPIO |
+|---|---|---|
+| Pi pin 3 SDA | D4 | 5 |
+| Pi pin 5 SCL | D5 | 6 |
+| ESC left thrust | D0 | 1 |
+| ESC right thrust | D1 | 2 |
+| ESC forward thrust | D3 | 4 |
+| ESC aux / capture fan | D8 | 7 |
+| Enable switch (normally open, to GND) | D9 | 8 |
+
+- Common ground: Pi, ESP32 and every ESC signal ground. 3.3 V I2C pull-ups.
+- D9 open is a hard motor cutoff and disarm, applied on the first raw open
+  sample (no debounce on the cut). It is not a battery disconnect: keep a
+  separate battery-level kill.
+- PWM: 50 Hz, 14-bit LEDC, 1000 to 1250 us (25% cap, `PWM_MAX_US` in `dtr_config.h`).
+
+## Flashing (Arduino IDE)
+
+1. Open `dtr_esp32_flight_driver.ino`. Keep all `dtr_*.h` headers next to it.
+2. Board: Seeed XIAO ESP32S3 (`esp32:esp32:XIAO_ESP32S3`), core Arduino-ESP32 3.3.12,
+   USB CDC On Boot: Enabled.
+3. First flash: set `DTR_BENCH_DRY_RUN` to `1` in `dtr_config.h`. No PWM is attached
+   and motor values only appear on Serial.
+4. Remove propellers and disconnect ESC batteries before every upload.
+5. Serial monitor at 115200. Commands: `status`, `disarm`, `estop`, `verbose on`,
+   `verbose off`. You can't arm, resume or reset an E-stop from serial.
+
+Host tests (no ESP32 toolchain needed): `./scripts/test_flight_driver.sh`.
+
+## Bench check first: I2C clock stretching on the Pi (BCM2835)
+
+Arduino-ESP32 3.3.12 answers `Wire.onRequest` as an I2C slave by briefly
+stretching SCL while the callback runs, even though `onI2cRequest()` only
+copies a prebuilt frame. The Pi's hardware controller (`i2c-bcm2835`,
+`/dev/i2c-1`) has a known clock-stretching limitation: a stretch at the wrong
+moment can corrupt or fail the read.
+
+1. Before any flight, test E3 reads on the actual Pi + XIAO pair, with the real
+   wiring and pull-ups: run pi-link with `--motor-i2c-bus 1` for several minutes
+   and watch the console's `Bus errors` / `last_error` and the ESP32 frame age.
+   Also check `dmesg` for i2c-bcm2835 timeout or "clock stretch" errors.
+2. If clock-stretch errors or bad E3 CRCs appear on `/dev/i2c-1`, switch to the
+   software (bit-banged) I2C driver, which fully supports clock stretching. Add
+   this line to the Pi's `/boot/firmware/config.txt` (`/boot/config.txt` on
+   older images), on the same GPIO2/GPIO3 pins (header pins 3 and 5), and
+   disable `dtparam=i2c_arm=on` so the two drivers don't share the pins:
+
+       dtoverlay=i2c-gpio,bus=3,i2c_gpio_sda=2,i2c_gpio_scl=3,i2c_gpio_delay_us=5
+
+   Reboot, confirm `/dev/i2c-3` exists, and start pi-link with
+   `--motor-i2c-bus 3`. Repeat step 1 on bus 3 before flying.
+
+## Behaviour the operator sees
+
+- The driver boots in PAUSE and disarmed. Priority: ESTOP > FAILSAFE > PAUSE > MANUAL > AUTO.
+- **Session:** the Pi sends PAUSE+SESSION_SYNC. If a new Pi session replaces an
+  earlier one, the driver disarms and you must open and close D9 (`cycle=1` until
+  you do). The cycle is debounced: D9 must stay open for at least 40 ms, then
+  stay closed for at least 40 ms, so a contact glitch can't satisfy it. An E-stop
+  stays latched across a session change.
+- **Resume:** PAUSE clears only when MANUAL or AUTO arrives with a *newer*
+  control epoch than the pause. Same-epoch requests return CONTROLLER_GATE. After
+  a pause, a link failsafe, a laptop-lease pause, a disarm-by-PAUSE or a Pi
+  re-sync, the operator has to press Resume (a new epoch).
+- **Arm:** close D9, then hold ARM (DEADMAN, zero axes) for 2 s. The driver stays
+  armed across MANUAL and AUTO. It disarms on DISARM_REQ, PAUSE, ESTOP, FAILSAFE,
+  D9 open, serial `disarm`, an output fault or a session change. Pause and
+  failsafe ramp the motors down at 5/s. E-stop, disarm and D9 cut them to zero
+  at once.
+- **Re-arm after any disarm:** let go of ARM first. After any disarm or cutoff
+  the driver ignores ARM_HOLD until it sees a frame without it (once D9 is
+  closed again), so a hold carried across the cutoff never re-arms. Then hold
+  neutral ARM for a fresh 2 s.
+- **Output fault:** if any PWM write fails, the driver idles every ESC and
+  inhibits arming until restart (`ready=0`). If an idle write also fails, that
+  pin is detached from LEDC and held LOW, and `hwf=1` latches until restart.
+- **Manual:** axes apply only with DEADMAN + MANUAL_AXES_VALID, for
+  min(ttl x 10 ms, 250 ms). When the lease ends, the motors return to neutral and
+  the driver stays armed.
+- **Failsafe:** if no E1 is accepted for more than 250 ms, the driver goes to
+  FAILSAFE, disarms and latches PAUSE.
+- **Auto:** needs a newer-epoch AUTO request, armed, no manual axes, and live 'V'
+  E2 from the current epoch. If guidance is gated, the request stays pending until
+  the next E1, so the E2 sent in the same Pi cycle can complete it. A request
+  that isn't confirmed by live 'V' E2 within 400 ms expires: it gets
+  CONTROLLER_GATE and the driver stays in MANUAL. Vision that arrives later never
+  starts AUTO on its own; press Autonomous again (a newer epoch). If E2 goes
+  stale (400 ms), the motors ramp to neutral and the mode stays AUTO with
+  `VISION_FRESH=0`. 'S' frames are logged only and never move the motors.
+- **Takeover:** any accepted E1 that asks for MANUAL or carries manual axes
+  switches to MANUAL in the same frame. Returning to AUTO then needs a newer epoch
+  (PILOT_OVERRIDE until then).
+- **E-stop:** latches on any CRC-valid ESTOP E1, including through the receive
+  ring's sticky bit. Reset with PAUSE+RESET_ESTOP at an epoch newer than the latch.
+  The driver stays in PAUSE afterwards.
+
+## Tethered bench checkout
+
+1. Flash with dry run on, D9 open. Serial should show `mode=PAUSE armed=0 enable=0 hal=dry-run hwf=0`.
+2. Start pi-link with the motor bus. Serial shows the session, and E3 reaches the
+   console (`esp_status.mode = pause`). Do the clock-stretching bench check
+   above here, before going further.
+3. Close D9 (`enable=1`). Resume, hold ARM 2 s, check `armed=1`.
+4. Drive each axis and confirm the `m=` values: up gives left and right, yaw right
+   gives left > right, forward gives the forward motor. Release and check that all
+   four ramp to 0.
+5. Check each cut: open D9, Pause, E-stop, kill pi-link (failsafe in about 250 ms),
+   restart pi-link (`cycle=1`, then open and close D9).
+6. AUTO in dry run: point the camera at a target, request AUTO and watch
+   `owner=vision` and the yaw sign. Take over with any manual key.
+7. Reflash with `DTR_BENCH_DRY_RUN 0`, props off and ESC batteries on. Repeat steps
+   3 to 5 and confirm the ESCs arm at 1000 us.
+
+## Flight progression
+
+1. Props on, tethered, manual only at the 25% PWM cap.
+2. Tethered AUTO SEARCH only. Check the sweep direction (default left), step
+   timing (0.9 s turn, 1 s observe, 6 steps) and the stop at neutral.
+3. Tethered TRACK and FAN_ON. Tune the `PROVISIONAL` gains in `dtr_config.h`: yaw
+   P, the 12 degree forward gate, elevation P and `kAutoAuthority`.
+4. ENTER and AVOID passes on a real goal, with a human holding takeover.
+5. Raise `PWM_MAX_US` only if the measured thrust requires it.

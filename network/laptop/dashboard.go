@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-//go:embed web/index.html web/style.css web/app.js web/manual.js
+//go:embed web/index.html web/style.css web/app.js web/manual.js web/mode.js
 var dashboardFiles embed.FS
 
 // Dashboard serves only local operator assets and delegates authenticated APIs.
@@ -41,7 +41,7 @@ func Dashboard(host string, api http.Handler, captures http.Handler) http.Handle
 			return
 		}
 		switch p {
-		case "/", "/style.css", "/app.js", "/manual.js":
+		case "/", "/style.css", "/app.js", "/manual.js", "/mode.js":
 			files.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)

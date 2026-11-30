@@ -1,0 +1,273 @@
+// DTR ESP32-S3 flight driver: E1/E2 in, E3 out over I2C (slave 0x42).
+// Board: Seeed XIAO ESP32-S3 (esp32:esp32:XIAO_ESP32S3), Arduino-ESP32 3.3.12.
+// Build with DTR_BENCH_DRY_RUN=1 (dtr_config.h) for a serial-only bench checkout.
+#include <Arduino.h>
+#include <Wire.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "dtr_config.h"
+#include "dtr_flight_protocol.h"
+#include "dtr_auto_guidance.h"
+#include "dtr_actuator_hal.h"
+#include "dtr_flight_arbiter.h"
+
+static const uint8_t kRxSlots = 4;
+
+// ---- Shared with the I2C callbacks (guarded by the two muxes) ----------------
+static portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE statusMux = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t rxRing[kRxSlots][dtr::kFrameSize];
+static uint8_t rxHead = 0;
+static uint8_t rxCount = 0;
+static uint32_t rxFaultsPending = 0;
+static bool estopSticky = false;
+static uint8_t latestStatus[dtr::kFrameSize];
+
+// ---- Main-loop state ---------------------------------------------------------
+static dtr::FlightArbiter arbiter;
+#if DTR_BENCH_DRY_RUN
+static dtr::DryRunHal hal;
+#else
+static dtr::LedcPwmHal hal;
+#endif
+static bool outputsReady = false;
+static bool physicalEnable = false;
+static bool verbose = false;
+static uint32_t lastTickMs = 0;
+static uint32_t lastReportMs = 0;
+static dtr::MotorOutputs lastWritten;
+static bool haveWritten = false;
+static bool hwFaultReported = false;
+static char serialLine[32];
+static size_t serialLen = 0;
+
+// Runs in the I2C slave context: copy into the ring, set the sticky E-stop bit
+// for any CRC-valid E1 that requests ESTOP, nothing else.
+static void onI2cReceive(int count) {
+  uint8_t frame[dtr::kFrameSize];
+  size_t n = 0;
+  while (Wire.available()) {
+    const int value = Wire.read();
+    if (n < dtr::kFrameSize) frame[n] = static_cast<uint8_t>(value);
+    ++n;
+  }
+  const bool sized = count == static_cast<int>(dtr::kFrameSize) && n == dtr::kFrameSize;
+  const bool estop = sized && frame[0] == dtr::kMagicE1 && frame[1] == dtr::kVersion &&
+                     frame[12] == static_cast<uint8_t>(dtr::Mode::ESTOP) &&
+                     frame[dtr::kCrcOffset] == dtr::crc8(frame);
+  portENTER_CRITICAL(&rxMux);
+  if (estop) estopSticky = true;
+  if (sized && rxCount < kRxSlots) {
+    memcpy(rxRing[(rxHead + rxCount) % kRxSlots], frame, dtr::kFrameSize);
+    ++rxCount;
+  } else {
+    ++rxFaultsPending;  // wrong length or ring full (newest dropped)
+  }
+  portEXIT_CRITICAL(&rxMux);
+}
+
+// Zero work: serve the prebuilt status. The BCM2835 master cannot tolerate
+// clock stretching, so nothing here may compute or block. The core still
+// stretches briefly around this callback: see FLIGHT_INTEGRATION.txt.
+static void onI2cRequest() {
+  uint8_t frame[dtr::kFrameSize];
+  portENTER_CRITICAL(&statusMux);
+  memcpy(frame, latestStatus, dtr::kFrameSize);
+  portEXIT_CRITICAL(&statusMux);
+  Wire.write(frame, dtr::kFrameSize);
+}
+
+static void publishStatus(uint32_t now) {
+  uint8_t frame[dtr::kFrameSize];
+  arbiter.encode_status(frame, now);
+  portENTER_CRITICAL(&statusMux);
+  memcpy(latestStatus, frame, dtr::kFrameSize);
+  portEXIT_CRITICAL(&statusMux);
+}
+
+// Never blocks: drops the line if the USB/UART buffer cannot take it now.
+static void say(const char* text) {
+  if (!Serial) return;
+  const int need = static_cast<int>(strlen(text)) + 2;
+  if (Serial.availableForWrite() < need) return;
+  Serial.println(text);
+}
+
+static bool sameOutputs(const dtr::MotorOutputs& a, const dtr::MotorOutputs& b) {
+  for (int i = 0; i < dtr::kMotorCount; ++i) {
+    if (a.m[i] != b.m[i]) return false;
+  }
+  return true;
+}
+
+static void writeOutputs(uint32_t now, bool force) {
+  const dtr::MotorOutputs out = arbiter.outputs();
+  if (!force && haveWritten && sameOutputs(out, lastWritten)) return;
+  if (outputsReady && hal.write(out)) {
+    lastWritten = out;
+    haveWritten = true;
+    return;
+  }
+  // Output fault: inhibit arming until restart, and drive everything to idle.
+  // disable() is retried on every forced tick; a channel that cannot confirm
+  // idle is detached and held LOW, and hal.hwFault() latches.
+  if (outputsReady) {
+    outputsReady = false;
+    arbiter.update(now, physicalEnable, false);
+    say("PWM write failed; outputs idled, arming inhibited until restart");
+  }
+  const bool idle = hal.disable();
+  lastWritten = dtr::MotorOutputs();
+  haveWritten = true;
+  if (!idle && !hwFaultReported) {
+    hwFaultReported = true;
+    say("PWM idle failed: ESC pins detached and held LOW (hw_fault=1)");
+  }
+}
+
+static const char* modeName(dtr::Mode m) {
+  switch (m) {
+    case dtr::Mode::ESTOP: return "ESTOP";
+    case dtr::Mode::PAUSE: return "PAUSE";
+    case dtr::Mode::MANUAL: return "MANUAL";
+    case dtr::Mode::AUTO: return "AUTO";
+    case dtr::Mode::FAILSAFE: return "FAILSAFE";
+  }
+  return "?";
+}
+
+static const char* ownerName(dtr::Owner o) {
+  switch (o) {
+    case dtr::Owner::NONE: return "none";
+    case dtr::Owner::LOCAL_PILOT: return "local_pilot";
+    case dtr::Owner::REMOTE_MANUAL: return "remote_manual";
+    case dtr::Owner::VISION: return "vision";
+  }
+  return "?";
+}
+
+static void reportStatus(uint32_t now) {
+  const dtr::MotorOutputs o = arbiter.outputs();
+  char line[280];
+  snprintf(line, sizeof(line),
+           "DTR mode=%s owner=%s armed=%d stop=%d pause=%d estop=%d failsafe=%d enable=%d ready=%d "
+           "cycle=%d arm_ms=%lu manual=%d vision=%d session=%08lx epoch=%lu m=%u,%u,%u,%u hal=%s hwf=%d rxf=%lu",
+           modeName(arbiter.actual_mode(now)), ownerName(arbiter.owner(now)), arbiter.armed() ? 1 : 0,
+           arbiter.stopping() ? 1 : 0, arbiter.pause_latched() ? 1 : 0, arbiter.estop_latched() ? 1 : 0,
+           arbiter.failsafe_active(now) ? 1 : 0, physicalEnable ? 1 : 0, outputsReady ? 1 : 0,
+           arbiter.needs_switch_cycle() ? 1 : 0, static_cast<unsigned long>(arbiter.arm_hold_ms(now)),
+           arbiter.manual_fresh(now) ? 1 : 0, arbiter.vision_fresh(now) ? 1 : 0,
+           static_cast<unsigned long>(arbiter.session()), static_cast<unsigned long>(arbiter.control_epoch()),
+           static_cast<unsigned>(o.m[0]), static_cast<unsigned>(o.m[1]), static_cast<unsigned>(o.m[2]),
+           static_cast<unsigned>(o.m[3]), hal.name(), hal.hwFault() ? 1 : 0,
+           static_cast<unsigned long>(arbiter.rx_faults()));
+  say(line);
+}
+
+// Serial monitor: status | disarm | estop | verbose on | verbose off | help.
+// There is deliberately no arm, resume or E-stop reset here.
+static void handleCommand(const char* cmd, uint32_t now) {
+  if (strcmp(cmd, "status") == 0) {
+    reportStatus(now);
+  } else if (strcmp(cmd, "disarm") == 0) {
+    arbiter.local_disarm();
+    say("disarmed (re-arm needs ARM released, then a fresh 2 s neutral ARM_HOLD from the Pi)");
+  } else if (strcmp(cmd, "estop") == 0) {
+    arbiter.local_estop();
+    say("E-STOP latched (reset needs a newer-epoch PAUSE+RESET_ESTOP from the Pi)");
+  } else if (strcmp(cmd, "verbose on") == 0) {
+    verbose = true;
+    say("verbose on");
+  } else if (strcmp(cmd, "verbose off") == 0) {
+    verbose = false;
+    say("verbose off");
+  } else if (cmd[0] != '\0') {
+    say("commands: status | disarm | estop | verbose on | verbose off");
+  }
+}
+
+static void serviceSerial(uint32_t now) {
+  int budget = 32;  // bounded work per loop
+  while (budget-- > 0 && Serial.available() > 0) {
+    const int c = Serial.read();
+    if (c < 0) break;
+    if (c == '\n' || c == '\r') {
+      serialLine[serialLen] = '\0';
+      handleCommand(serialLine, now);
+      serialLen = 0;
+    } else if (serialLen + 1 < sizeof(serialLine)) {
+      serialLine[serialLen++] = static_cast<char>(c);
+    } else {
+      serialLen = 0;  // overlong line: discard
+    }
+  }
+  const uint32_t period = verbose ? 200u : 2000u;
+  if (dtr::elapsed_ms(now, lastReportMs, period)) {
+    lastReportMs = now;
+    reportStatus(now);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(dtr::ENABLE_PIN, INPUT_PULLUP);
+  outputsReady = hal.begin();
+  if (!outputsReady) say("PWM attach failed; arming inhibited");
+  physicalEnable = digitalRead(dtr::ENABLE_PIN) == LOW;
+  const uint32_t now = millis();
+  arbiter.update(now, physicalEnable, outputsReady);
+  writeOutputs(now, true);
+  publishStatus(now);
+  lastTickMs = now;
+  // Callbacks must be registered before Wire.begin() in slave mode.
+  Wire.onReceive(onI2cReceive);
+  Wire.onRequest(onI2cRequest);
+  if (!Wire.begin(dtr::I2C_ADDRESS, dtr::SDA_PIN, dtr::SCL_PIN, dtr::I2C_HZ)) {
+    outputsReady = false;
+    say("I2C init failed; arming inhibited");
+  }
+#if DTR_BENCH_DRY_RUN
+  say("DTR flight driver DRY RUN: no PWM attached. Boots PAUSED + disarmed.");
+#else
+  say("DTR flight driver: boots PAUSED + disarmed. Close D9, resume, hold neutral ARM 2 s.");
+#endif
+}
+
+void loop() {
+  uint8_t frames[kRxSlots][dtr::kFrameSize];
+  uint8_t count = 0;
+  uint32_t faults = 0;
+  bool estop = false;
+  portENTER_CRITICAL(&rxMux);
+  count = rxCount;
+  for (uint8_t i = 0; i < count; ++i) {
+    memcpy(frames[i], rxRing[(rxHead + i) % kRxSlots], dtr::kFrameSize);
+  }
+  rxHead = static_cast<uint8_t>((rxHead + count) % kRxSlots);
+  rxCount = 0;
+  faults = rxFaultsPending;
+  rxFaultsPending = 0;
+  estop = estopSticky;
+  estopSticky = false;
+  portEXIT_CRITICAL(&rxMux);
+
+  const uint32_t now = millis();
+  physicalEnable = digitalRead(dtr::ENABLE_PIN) == LOW;  // raw: an open cuts this loop
+  if (hal.hwFault()) outputsReady = false;              // permanent until restart
+  if (estop) arbiter.on_isr_estop();
+  for (uint32_t i = 0; i < faults; ++i) arbiter.on_receive_fault();
+  arbiter.update(now, physicalEnable, outputsReady);
+  for (uint8_t i = 0; i < count; ++i) arbiter.on_frame(frames[i], dtr::kFrameSize, now);
+  arbiter.update(now, physicalEnable, outputsReady);
+  bool tick = false;
+  if (dtr::elapsed_ms(now, lastTickMs, dtr::kControlPeriodMs)) {
+    lastTickMs = now;
+    arbiter.control_tick(now);
+    tick = true;
+  }
+  writeOutputs(now, tick);  // cuts apply on this iteration, not the next tick
+  publishStatus(now);
+  serviceSerial(now);
+  delay(1);
+}

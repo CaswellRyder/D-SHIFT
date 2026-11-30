@@ -23,6 +23,11 @@ func main() {
 		os.Exit(1)
 	}
 }
+
+type modeRequest struct {
+	Mode string `json:"mode"`
+}
+
 func request(ctx context.Context, base, path string, body any) error {
 	method := "GET"
 	var b io.Reader
@@ -43,7 +48,9 @@ func request(ctx context.Context, base, path string, body any) error {
 		r.Header.Set("X-DTR-Request", "1")
 	}
 	client := http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if sample, ok := body.(protocol.ManualPayload); ok && sample.Hold {
+	sample, _ := body.(protocol.ManualPayload)
+	mode, _ := body.(modeRequest)
+	if sample.Hold || mode.Mode == "auto" || path == "resume" || path == "estop/reset" {
 		stateRequest, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(base, "/")+"/api/state", nil)
 		if err != nil {
 			return err
@@ -100,11 +107,21 @@ func run() error {
 			return fmt.Errorf("unexpected arguments")
 		}
 		return request(ctx, *base, "state", nil)
-	case "reset":
+	case "mode":
+		if len(args) != 1 || (args[0] != "manual" && args[0] != "auto") {
+			return fmt.Errorf("expected mode manual or mode auto")
+		}
+		return request(ctx, *base, "mode", modeRequest{Mode: args[0]})
+	case "reset", "pause", "stop", "resume", "estop", "disarm":
 		if len(args) != 0 {
 			return fmt.Errorf("unexpected arguments")
 		}
-		return request(ctx, *base, "reset", struct{}{})
+		return request(ctx, *base, cmd, struct{}{})
+	case "reset-estop":
+		if len(args) != 0 {
+			return fmt.Errorf("unexpected arguments")
+		}
+		return request(ctx, *base, "estop/reset", struct{}{})
 	case "mission":
 		f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		op := f.Uint("op", 0, "opaque operation byte")
@@ -124,6 +141,7 @@ func run() error {
 		f.Float64Var(&p.Up, "up", 0, "normalized axis")
 		f.Float64Var(&p.Yaw, "yaw", 0, "normalized axis")
 		f.BoolVar(&p.Hold, "hold", false, "hold sample")
+		f.BoolVar(&p.ArmHold, "arm-hold", false, "request arming with a held neutral sample")
 		seconds := f.Float64("seconds", 0, "explicit bounded demo duration, at most 60 seconds")
 		if e := f.Parse(args); e != nil {
 			return e
@@ -156,6 +174,6 @@ func run() error {
 			}
 		}
 	default:
-		return fmt.Errorf("expected state, manual, mission or reset")
+		return fmt.Errorf("expected state, manual, mode, mission, pause, resume, estop, disarm, reset-estop or reset")
 	}
 }
