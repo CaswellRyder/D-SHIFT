@@ -1,4 +1,4 @@
-// Package laptop owns the authenticated bench recording client.
+// Package laptop owns the authenticated operator client.
 package laptop
 
 import (
@@ -20,6 +20,11 @@ var ErrUnknown = errors.New("mission outcome unknown; explicit reset required")
 var ErrLink = errors.New("authenticated bench link unavailable")
 
 const launchUnavailableReason = "Autonomous launch and stabilization are unavailable. Optional ESP32 manual motor control is bench only."
+
+const (
+	linkFreshness  = 750 * time.Millisecond
+	sessionTimeout = time.Duration(protocol.SessionTimeoutMS) * time.Millisecond
+)
 
 // LaunchCapability describes controller execution, independently of bench-link health.
 type LaunchCapability struct {
@@ -45,8 +50,11 @@ type State struct {
 	MissionUnknown   bool                `json:"mission_unknown"`
 	BenchOnly        bool                `json:"bench_only"`
 	Applied          bool                `json:"applied"`
-	ControllerActual any                 `json:"controller_actual"`
-	ESPStatus        any                 `json:"esp_status"`
+	ModeRequested    string              `json:"mode_requested"`
+	ModeStatus       string              `json:"mode_status"`
+	ESPConnected     bool                `json:"esp_connected"`
+	ControllerActual *string             `json:"controller_actual"`
+	ESPStatus        *protocol.ESPStatus `json:"esp_status"`
 	LocalJournalOK   *bool               `json:"local_journal_ok"`
 	Launch           LaunchCapability    `json:"launch"`
 }
@@ -55,10 +63,15 @@ type Client struct {
 	paused        atomic.Bool
 	pauseStatus   string
 	safetyPending atomic.Int64
+	disarmPending atomic.Bool
+	autoEpoch     uint64
+	modeRequested string
+	modeStatus    string
 	inhibited     atomic.Bool
 	generation    atomic.Uint64
 	epoch         uint64
 	estopStatus   string
+	transportMu   sync.Mutex
 	mu            sync.Mutex
 	conn          *net.UDPConn
 	socketMu      sync.Mutex
@@ -69,7 +82,8 @@ type Client struct {
 	session       protocol.SessionID
 	seq           map[protocol.Kind]uint64
 	tick          uint64
-	anchor        time.Time
+	lastSentTick  uint64
+	replyAt       time.Time
 	telemetry     *protocol.Telemetry
 	received      time.Time
 	telemetryAt   time.Time
@@ -192,12 +206,13 @@ func socketOnInterface(conn *net.UDPConn, name string) bool {
 	return false
 }
 func (c *Client) InterfaceCurrent(name string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return socketOnInterface(c.conn, name)
+	c.socketMu.Lock()
+	conn := c.conn
+	c.socketMu.Unlock()
+	return socketOnInterface(conn, name)
 }
 
-// Caller holds mu; socketMu also protects the pointer used by Safety's interrupt.
+// Caller holds transportMu; socketMu protects the pointer used by Safety's interrupt.
 func (c *Client) replaceSocket(conn *net.UDPConn) error {
 	c.socketMu.Lock()
 	if c.closed {
@@ -230,8 +245,10 @@ func (c *Client) ensureInterface() error {
 			return err
 		}
 		c.session = protocol.SessionID{}
+		c.replyAt = time.Time{}
 		c.received = time.Time{}
 		c.telemetry = nil
+		c.clearMode()
 		c.generation.Add(1)
 		c.paused.Store(true)
 		c.pauseStatus = "waiting_for_wifi"
@@ -252,6 +269,10 @@ func (c *Client) State() State {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := State{BenchOnly: true, MissionUnknown: c.unknown, EstopRequested: c.inhibited.Load(), InputInhibited: c.inhibited.Load() || c.paused.Load(), PauseRequested: c.paused.Load(), PauseStatus: c.pauseStatus, EstopStatus: c.estopStatus, Launch: unavailableLaunch()}
+	s.ModeRequested, s.ModeStatus = c.modeRequested, c.modeStatus
+	if s.ModeRequested == "" {
+		s.ModeRequested, s.ModeStatus = "manual", "clear"
+	}
 	if s.PauseStatus == "" {
 		s.PauseStatus = "clear"
 	}
@@ -266,8 +287,8 @@ func (c *Client) State() State {
 	if !c.received.IsZero() {
 		age := time.Since(c.received).Milliseconds()
 		s.AgeMS = &age
-		if age <= 750 {
-			s.Connected = c.session != (protocol.SessionID{})
+		if age < linkFreshness.Milliseconds() && c.telemetry != nil && c.session != (protocol.SessionID{}) {
+			s.Connected = true
 			t := *c.telemetry
 			if t.Vision.AgeMS != nil {
 				// Include the full request/response interval conservatively, then
@@ -282,11 +303,54 @@ func (c *Client) State() State {
 					t.Vision.Error = "stale"
 				}
 			}
+			t.ESPStatus = c.currentESP()
+			t.ESPConnected = t.ESPStatus != nil
+			t.BenchOnly = !t.ESPConnected
+			if !t.ESPConnected {
+				t.BatteryV = nil
+				if c.telemetry.ESPConnected {
+					t.ControllerStatus = "disconnected"
+					t.AutoActive = false
+				}
+			}
+			s.ESPStatus, s.ESPConnected, s.BenchOnly = t.ESPStatus, t.ESPConnected, t.BenchOnly
+			if s.ESPStatus != nil {
+				s.ControllerActual = &s.ESPStatus.Mode
+				if s.ESPStatus.EstopLatched {
+					s.EstopRequested, s.InputInhibited, s.EstopStatus = true, true, "confirmed"
+				}
+			}
 			s.Telemetry = &t
+			if s.ModeRequested == "auto" && s.ModeStatus == "confirmed" && !t.AutoActive {
+				s.ModeStatus = "unknown"
+			}
 		}
+	}
+	if !s.Connected && s.ModeStatus != "clear" {
+		s.ModeStatus = "unknown"
 	}
 	return s
 }
+
+func (c *Client) currentESP() *protocol.ESPStatus {
+	if c.telemetry == nil || c.telemetry.ESPStatus == nil || c.session == (protocol.SessionID{}) {
+		return nil
+	}
+	status := *c.telemetry.ESPStatus
+	elapsed := uint64(max(0, time.Since(c.received).Milliseconds()))
+	limit := uint64(linkFreshness.Milliseconds())
+	if status.AgeMS >= limit || elapsed >= limit-status.AgeMS {
+		return nil
+	}
+	status.AgeMS += elapsed
+	return &status
+}
+
+func (c *Client) clearMode() {
+	c.autoEpoch = 0
+	c.modeRequested, c.modeStatus = "manual", "clear"
+}
+
 func (c *Client) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -298,7 +362,12 @@ func (c *Client) record(event string, receipt *protocol.Receipt) {
 		c.journal.Record(event, receipt)
 	}
 }
-func (c *Client) exchange(ctx context.Context, p protocol.Packet, want protocol.Kind, budget time.Duration, retry bool) (protocol.Packet, time.Time, error) {
+
+// The caller owns transportMu and holds mu. Release the state lock while
+// waiting on the socket so State remains available even on a dead link.
+func (c *Client) exchange(ctx context.Context, p protocol.Packet, want protocol.Kind, budget time.Duration, retry bool) (protocol.Packet, time.Time, time.Time, error) {
+	c.mu.Unlock()
+	defer c.mu.Lock()
 	generation := c.generation.Load()
 	if expected, ok := ctx.Value(exchangeGenerationKey{}).(uint64); ok {
 		generation = expected
@@ -310,22 +379,22 @@ func (c *Client) exchange(ctx context.Context, p protocol.Packet, want protocol.
 	}
 	wire, err := protocol.Marshal(c.key, p)
 	if err != nil {
-		return protocol.Packet{}, start, ErrLink
+		return protocol.Packet{}, start, time.Time{}, ErrLink
 	}
 	next := start
 	for time.Now().Before(deadline) {
 		if generation != c.generation.Load() || ((p.Kind == protocol.Manual || p.Kind == protocol.Mission) && c.safetyPending.Load() > 0) {
-			return protocol.Packet{}, start, ErrLink
+			return protocol.Packet{}, start, time.Time{}, ErrLink
 		}
 		if ctx.Err() != nil {
-			return protocol.Packet{}, start, ctx.Err()
+			return protocol.Packet{}, start, time.Time{}, ctx.Err()
 		}
 		if !time.Now().Before(next) {
 			if !time.Now().Before(deadline) || ctx.Err() != nil {
 				break
 			}
 			if _, err = c.conn.Write(wire); err != nil {
-				return protocol.Packet{}, start, ErrLink
+				return protocol.Packet{}, start, time.Time{}, ErrLink
 			}
 			if retry {
 				next = time.Now().Add(100 * time.Millisecond)
@@ -338,13 +407,17 @@ func (c *Client) exchange(ctx context.Context, p protocol.Packet, want protocol.
 			readUntil = next
 		}
 		c.conn.SetReadDeadline(readUntil)
+		if generation != c.generation.Load() {
+			return protocol.Packet{}, start, time.Time{}, ErrLink
+		}
 		var b [protocol.MaxDatagram + 1]byte
 		n, err := c.conn.Read(b[:])
+		received := time.Now()
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
-			return protocol.Packet{}, start, ErrLink
+			return protocol.Packet{}, start, time.Time{}, ErrLink
 		}
 		r, err := protocol.Unmarshal(c.key, b[:n])
 		if err != nil || r.Kind != want || r.Sequence != p.Sequence {
@@ -353,21 +426,22 @@ func (c *Client) exchange(ctx context.Context, p protocol.Packet, want protocol.
 		if want != protocol.Welcome && r.Session != p.Session {
 			continue
 		}
-		if want == protocol.MissionAck || want == protocol.ManualAck || want == protocol.SafetyAck {
+		if want == protocol.MissionAck || want == protocol.ManualAck || want == protocol.SafetyAck || want == protocol.ModeAck {
 			var ack protocol.Receipt
-			if protocol.DecodeJSON(r.Payload, &ack) != nil || ack.Digest != protocol.Digest(p.Payload) || !ack.BenchOnly || ack.Applied || (ack.Status != protocol.StatusQueued && ack.Status != protocol.StatusBusy && ack.Status != protocol.StatusRejected) {
+			if protocol.DecodeJSON(r.Payload, &ack) != nil || ack.Digest != protocol.Digest(p.Payload) || !ack.BenchOnly || ack.Applied ||
+				(want == protocol.ModeAck && ack.Mode != "manual" && ack.Mode != "auto") || (ack.Status != protocol.StatusQueued && ack.Status != protocol.StatusBusy && ack.Status != protocol.StatusRejected) {
 				continue
 			}
 		}
-		if !time.Now().Before(deadline) {
+		if !received.Before(deadline) {
 			break
 		}
 		if generation != c.generation.Load() {
-			return protocol.Packet{}, start, ErrLink
+			return protocol.Packet{}, start, time.Time{}, ErrLink
 		}
-		return r, start, nil
+		return r, start, received, nil
 	}
-	return protocol.Packet{}, start, ErrLink
+	return protocol.Packet{}, start, time.Time{}, ErrLink
 }
 func (c *Client) hello(ctx context.Context) error {
 	var nonce [16]byte
@@ -376,7 +450,7 @@ func (c *Client) hello(ctx context.Context) error {
 	}
 	ns := hex.EncodeToString(nonce[:])
 	raw, _ := protocol.JSON(protocol.HelloPayload{Nonce: ns})
-	r, sent, err := c.exchange(ctx, protocol.Packet{Kind: protocol.Hello, Payload: raw}, protocol.Welcome, 200*time.Millisecond, false)
+	r, _, received, err := c.exchange(ctx, protocol.Packet{Kind: protocol.Hello, Payload: raw}, protocol.Welcome, 200*time.Millisecond, false)
 	if err != nil {
 		return err
 	}
@@ -384,10 +458,11 @@ func (c *Client) hello(ctx context.Context) error {
 	if protocol.DecodeJSON(r.Payload, &w) != nil || w.Nonce != ns || !w.BenchOnly || w.Applied || r.Session == (protocol.SessionID{}) {
 		return ErrLink
 	}
+	c.clearMode()
 	c.session = r.Session
 	c.seq = make(map[protocol.Kind]uint64)
-	c.tick = r.TickMS
-	c.anchor = sent
+	c.lastSentTick = 0
+	c.tick, c.replyAt = r.TickMS, received
 	return nil
 }
 func (c *Client) packet(kind protocol.Kind, v any) (protocol.Packet, error) {
@@ -396,23 +471,32 @@ func (c *Client) packet(kind protocol.Kind, v any) (protocol.Packet, error) {
 	}
 	c.seq[kind]++
 	raw, err := protocol.JSON(v)
-	return protocol.Packet{Kind: kind, Sequence: c.seq[kind], Session: c.session, TickMS: c.tick, Payload: raw}, err
+	elapsed := uint64(max(0, time.Since(c.replyAt).Milliseconds()))
+	tick := c.tick + min(elapsed, ^uint64(0)-c.tick)
+	c.lastSentTick = max(c.lastSentTick, tick)
+	return protocol.Packet{Kind: kind, Sequence: c.seq[kind], Session: c.session, TickMS: c.lastSentTick, Payload: raw}, err
 }
 func (c *Client) poll(ctx context.Context) error {
-	p, err := c.packet(protocol.Poll, struct{}{})
+	v := protocol.PollPayload{}
+	if c.autoEpoch != 0 && c.safetyPending.Load() == 0 {
+		v.AutoEpoch = &c.autoEpoch
+	}
+	p, err := c.packet(protocol.Poll, v)
 	if err != nil {
 		return err
 	}
-	r, sent, err := c.exchange(ctx, p, protocol.TelemetryReply, 200*time.Millisecond, false)
+	r, sent, received, err := c.exchange(ctx, p, protocol.TelemetryReply, 200*time.Millisecond, false)
 	if err != nil {
 		return err
 	}
 	var t protocol.Telemetry
-	if protocol.DecodeJSON(r.Payload, &t) != nil || !t.BenchOnly || t.Applied {
+	if protocol.DecodeJSON(r.Payload, &t) != nil || t.Applied ||
+		(t.Mode != "manual" && t.Mode != "auto") || (t.AutoActive && t.Mode != "auto") ||
+		t.BenchOnly == t.ESPConnected || t.ESPConnected != (t.ESPStatus != nil) ||
+		(t.ESPStatus != nil && !t.ESPStatus.Connected) {
 		return ErrLink
 	}
-	c.tick = r.TickMS
-	c.anchor = sent
+	c.tick, c.replyAt = r.TickMS, received
 	c.epoch = t.ControlEpoch
 	if t.BenchPaused {
 		c.paused.Store(true)
@@ -422,16 +506,30 @@ func (c *Client) poll(ctx context.Context) error {
 		c.inhibited.Store(true)
 		c.estopStatus = "confirmed"
 	}
+	switch {
+	case t.BenchPaused || t.BenchEstop:
+		c.clearMode()
+	case c.modeRequested == "auto" && c.autoEpoch == t.ControlEpoch && t.Mode == "auto":
+		c.modeStatus = "requested"
+		if t.AutoActive {
+			c.modeStatus = "confirmed"
+		}
+	case t.Mode == "manual" && c.modeRequested == "manual" && (c.modeStatus == "requested" || c.modeStatus == "unknown"):
+		c.modeStatus = "confirmed"
+	case t.Mode == "manual" && c.modeRequested == "auto":
+		c.clearMode()
+	}
 	c.telemetry = &t
 	c.telemetryAt = sent
-	c.received = time.Now()
+	c.received = received
 	return nil
 }
 func (c *Client) connect(ctx context.Context) error {
-	if err := c.ensureInterface(); err != nil {
-		return err
-	}
 	generation := c.generation.Load()
+	if expected, ok := ctx.Value(exchangeGenerationKey{}).(uint64); ok {
+		generation = expected
+	}
+	ctx = context.WithValue(ctx, exchangeGenerationKey{}, generation)
 	deadline := time.Now().Add(3 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -442,31 +540,38 @@ func (c *Client) connect(ctx context.Context) error {
 		if generation != c.generation.Load() {
 			return ErrLink
 		}
-		if c.hello(ctx) == nil && c.poll(ctx) == nil {
+		if (c.session != (protocol.SessionID{}) || c.hello(ctx) == nil) && c.poll(ctx) == nil {
 			return nil
 		}
+		c.expireSession()
+		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return ErrLink
 		case <-time.After(50 * time.Millisecond):
 		}
+		c.mu.Lock()
 	}
 	return ErrLink
 }
 func (c *Client) Poll(ctx context.Context) error {
+	if c.safetyPending.Load() > 0 {
+		return ErrLink
+	}
+	c.transportMu.Lock()
+	defer c.transportMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.safetyPending.Load() > 0 {
+		return ErrLink
+	}
 	if err := c.ensureInterface(); err != nil {
 		return err
 	}
-	if c.session == (protocol.SessionID{}) || time.Since(c.anchor) > 300*time.Millisecond {
-		return c.connect(ctx)
+	ctx = context.WithValue(ctx, exchangeGenerationKey{}, c.generation.Load())
+	if c.safetyPending.Load() > 0 {
+		return ErrLink
 	}
-	if err := c.poll(ctx); err != nil {
-		c.session = protocol.SessionID{}
-		return err
-	}
-	return nil
+	return c.connectOrPoll(ctx)
 }
 func (c *Client) Run(ctx context.Context) {
 	ticker := time.NewTicker(200 * time.Millisecond)
@@ -499,6 +604,8 @@ func (c *Client) command(ctx context.Context, kind protocol.Kind, v any) (protoc
 	if expected, ok := ctx.Value(manualGenerationKey{}).(uint64); ok && expected != generation {
 		return protocol.Receipt{}, errors.New("old manual input generation")
 	}
+	c.transportMu.Lock()
+	defer c.transportMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if generation != c.generation.Load() || (c.inhibited.Load() || c.paused.Load()) || c.safetyPending.Load() > 0 {
@@ -513,20 +620,25 @@ func (c *Client) command(ctx context.Context, kind protocol.Kind, v any) (protoc
 	if c.journal != nil && !c.journal.OK() {
 		return protocol.Receipt{}, errors.New("journal unavailable")
 	}
-	if c.session == (protocol.SessionID{}) || time.Since(c.anchor) > 100*time.Millisecond {
+	c.expireSession()
+	modeNeedsPoll := kind == protocol.Mode && (c.telemetry == nil || time.Since(c.received) >= time.Duration(protocol.FreshMS)*time.Millisecond)
+	if c.session == (protocol.SessionID{}) || time.Since(c.replyAt) > 100*time.Millisecond || modeNeedsPoll {
 		// A manual sample belongs to this operator instant. Never hold it through
 		// reconnect; polling may reconnect separately and the operator must sample again.
-		if kind == protocol.Manual {
+		if kind == protocol.Manual || kind == protocol.Mode {
 			if c.session == (protocol.SessionID{}) {
 				return protocol.Receipt{}, ErrLink
 			}
 			if err := c.poll(ctx); err != nil {
-				c.session = protocol.SessionID{}
+				c.expireSession()
 				return protocol.Receipt{}, err
 			}
 		} else if err := c.connectOrPoll(ctx); err != nil {
 			return protocol.Receipt{}, err
 		}
+	}
+	if kind == protocol.Mode && (c.telemetry == nil || time.Since(c.received) >= time.Duration(protocol.FreshMS)*time.Millisecond) {
+		return protocol.Receipt{}, ErrLink
 	}
 	if generation != c.generation.Load() || (c.inhibited.Load() || c.paused.Load()) || c.safetyPending.Load() > 0 {
 		return protocol.Receipt{}, errors.New("bench input inhibited")
@@ -538,26 +650,52 @@ func (c *Client) command(ctx context.Context, kind protocol.Kind, v any) (protoc
 	case protocol.MissionPayload:
 		value.Epoch = c.epoch
 		v = value
+	case protocol.ModePayload:
+		value.Epoch = c.epoch
+		v = value
 	}
 	p, err := c.packet(kind, v)
 	if err != nil {
 		return protocol.Receipt{}, err
 	}
 	want := protocol.ManualAck
-	if kind == protocol.Mission {
+	switch kind {
+	case protocol.Mission:
 		want = protocol.MissionAck
+	case protocol.Mode:
+		want = protocol.ModeAck
+		c.modeRequested, c.modeStatus = "auto", "requested"
 	}
-	r, sent, err := c.exchange(ctx, p, want, 200*time.Millisecond, kind == protocol.Mission)
+	r, _, received, err := c.exchange(ctx, p, want, 200*time.Millisecond, kind != protocol.Manual)
 	if err == nil {
 		var receipt protocol.Receipt
 		err = protocol.DecodeJSON(r.Payload, &receipt)
 		if err == nil && receipt.Digest == protocol.Digest(p.Payload) && receipt.BenchOnly && !receipt.Applied && (receipt.Status == protocol.StatusQueued || receipt.Status == protocol.StatusBusy || receipt.Status == protocol.StatusRejected) {
-			c.tick = r.TickMS
-			c.anchor = sent
+			c.tick, c.replyAt = r.TickMS, received
+			if receipt.Mode != "" {
+				c.epoch = receipt.Epoch
+			}
 			c.record("receipt", &receipt)
+			if kind == protocol.Mode {
+				switch {
+				case receipt.Status == protocol.StatusQueued && receipt.Mode == "auto" && receipt.Epoch != 0:
+					c.autoEpoch = receipt.Epoch
+					_ = c.poll(ctx)
+				case c.autoEpoch == 0:
+					c.clearMode()
+				}
+			} else if kind == protocol.Manual && receipt.Mode == "manual" && c.modeRequested == "auto" {
+				c.autoEpoch = 0
+				c.modeRequested, c.modeStatus = "manual", "requested"
+			}
 			return receipt, nil
 		}
 		err = ErrLink
+	}
+	c.expireSession()
+	if kind == protocol.Mode || (kind == protocol.Manual && c.autoEpoch != 0 && takingOver(v.(protocol.ManualPayload))) {
+		c.autoEpoch = 0
+		c.modeStatus = "unknown"
 	}
 	if kind == protocol.Mission {
 		c.unknown = true
@@ -567,14 +705,23 @@ func (c *Client) command(ctx context.Context, kind protocol.Kind, v any) (protoc
 	return protocol.Receipt{}, err
 }
 func (c *Client) connectOrPoll(ctx context.Context) error {
+	c.expireSession()
 	if c.session == (protocol.SessionID{}) {
+		if err := c.ensureInterface(); err != nil {
+			return err
+		}
 		return c.connect(ctx)
 	}
-	if err := c.poll(ctx); err != nil {
+	err := c.poll(ctx)
+	c.expireSession()
+	return err
+}
+
+func (c *Client) expireSession() {
+	if c.session != (protocol.SessionID{}) && time.Since(c.replyAt) >= sessionTimeout {
 		c.session = protocol.SessionID{}
-		return c.connect(ctx)
+		c.clearMode()
 	}
-	return nil
 }
 func (c *Client) Manual(ctx context.Context, p protocol.ManualPayload) (protocol.Receipt, error) {
 	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
@@ -593,7 +740,28 @@ func (c *Client) Mission(ctx context.Context, p protocol.MissionPayload) (protoc
 	}
 	return c.command(ctx, protocol.Mission, p)
 }
+func (c *Client) Mode(ctx context.Context, mode string) (protocol.Receipt, error) {
+	switch mode {
+	case "manual":
+		return c.safety(ctx, "mode_manual")
+	case "auto":
+		if _, ok := ctx.Value(manualGenerationKey{}).(uint64); !ok {
+			return protocol.Receipt{}, errors.New("fresh input generation required")
+		}
+		return c.command(ctx, protocol.Mode, protocol.ModePayload{Mode: mode})
+	default:
+		return protocol.Receipt{}, errors.New("invalid mode")
+	}
+}
+
+func takingOver(p protocol.ManualPayload) bool {
+	return p.Hold && (p.Forward != 0 || p.Right != 0 || p.Up != 0 || p.Yaw != 0)
+}
+
 func ValidManual(p protocol.ManualPayload) bool {
+	if p.ArmHold && (!p.Hold || takingOver(p)) {
+		return false
+	}
 	for _, v := range []float64{p.Forward, p.Right, p.Up, p.Yaw} {
 		if !(v >= -1 && v <= 1) || (!p.Hold && v != 0) {
 			return false
@@ -608,9 +776,13 @@ func (c *Client) Safety(ctx context.Context, action string) (protocol.Receipt, e
 	if action == "stop" {
 		action = "pause"
 	}
-	if action != "pause" && action != "resume" && action != "estop" && action != "reset" {
+	if action != "pause" && action != "resume" && action != "estop" && action != "reset" && action != "disarm" {
 		return protocol.Receipt{}, errors.New("invalid safety action")
 	}
+	return c.safety(ctx, action)
+}
+
+func (c *Client) safety(ctx context.Context, action string) (protocol.Receipt, error) {
 	clearing := action == "reset" || action == "resume"
 	c.controlMu.Lock()
 	if action == "resume" && c.inhibited.Load() {
@@ -633,7 +805,10 @@ func (c *Client) Safety(ctx context.Context, action string) (protocol.Receipt, e
 		c.inhibited.Store(true)
 		c.paused.Store(true)
 	}
-	if action == "pause" {
+	if action == "disarm" {
+		c.disarmPending.Store(true)
+	}
+	if action == "pause" || action == "disarm" {
 		c.paused.Store(true)
 	}
 	c.controlMu.Unlock()
@@ -645,15 +820,23 @@ func (c *Client) Safety(ctx context.Context, action string) (protocol.Receipt, e
 	if interrupt != nil {
 		interrupt.SetReadDeadline(time.Now())
 	}
+	c.transportMu.Lock()
+	defer c.transportMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if generation != c.generation.Load() {
 		return protocol.Receipt{}, ErrLink
 	}
+	c.autoEpoch = 0
+	if action == "mode_manual" {
+		c.modeRequested, c.modeStatus = "manual", "requested"
+	} else {
+		c.clearMode()
+	}
 	if action == "estop" {
 		c.estopStatus = "requested"
 	}
-	if action == "pause" {
+	if action == "pause" || action == "disarm" {
 		c.pauseStatus = "requested"
 	}
 	c.record("safety_"+action, nil)
@@ -662,91 +845,104 @@ func (c *Client) Safety(ctx context.Context, action string) (protocol.Receipt, e
 			c.inhibited.Store(true)
 			c.estopStatus = "unknown"
 		}
-		if action == "pause" || action == "resume" {
+		if action == "mode_manual" {
+			c.modeRequested, c.modeStatus = "manual", "unknown"
+		}
+		if action == "pause" || action == "resume" || action == "disarm" {
 			c.paused.Store(true)
 			c.pauseStatus = "unknown"
 		}
 	}
-	if err := c.connectOrPoll(ctx); err != nil {
-		fail()
-		return protocol.Receipt{}, err
+	urgent := action == "estop" || action == "pause" || action == "mode_manual" || action == "disarm"
+	if c.session == (protocol.SessionID{}) && urgent && c.waitInterface != "" {
+		// A first Wi-Fi bind invalidates previous input but must keep this
+		// stop request if it still owns the current generation.
+		c.controlMu.Lock()
+		if generation != c.generation.Load() {
+			c.controlMu.Unlock()
+			return protocol.Receipt{}, ErrLink
+		}
+		err := c.ensureInterface()
+		generation = c.generation.Load()
+		c.controlMu.Unlock()
+		if err != nil {
+			fail()
+			return protocol.Receipt{}, err
+		}
+		ctx = context.WithValue(ctx, exchangeGenerationKey{}, generation)
 	}
-	if action == "resume" && c.inhibited.Load() {
+	if !urgent || c.session == (protocol.SessionID{}) || time.Since(c.replyAt) >= 1800*time.Millisecond {
+		if err := c.connectOrPoll(ctx); err != nil {
+			fail()
+			return protocol.Receipt{}, err
+		}
+	}
+	espEstopped := c.telemetry != nil && c.telemetry.ESPStatus != nil && c.telemetry.ESPStatus.EstopLatched
+	if action == "resume" && (c.inhibited.Load() || espEstopped) {
 		return protocol.Receipt{}, errors.New("E-stop must be reset before resume")
+	}
+	if action == "reset" && !c.inhibited.Load() && !espEstopped {
+		return protocol.Receipt{}, ErrLink
 	}
 	if clearing && c.journal != nil && !c.journal.OK() {
 		fail()
 		return protocol.Receipt{}, errors.New("journal unavailable")
 	}
-	// An emergency request may have superseded a Pause before either reached
-	// the receiver. Establish the requested Pause before any emergency clear,
-	// including recovery from an unknown/lost E-stop outcome.
-	if action == "reset" && c.paused.Load() && (c.telemetry == nil || !c.telemetry.BenchPaused) {
-		barrier, err := c.packet(protocol.Safety, protocol.SafetyPayload{Action: "pause", Epoch: c.epoch})
-		if err != nil {
-			fail()
-			return protocol.Receipt{}, err
-		}
-		reply, sent, err := c.exchange(ctx, barrier, protocol.SafetyAck, 200*time.Millisecond, true)
-		if err != nil {
-			fail()
-			return protocol.Receipt{}, err
-		}
-		var ack protocol.Receipt
-		if protocol.DecodeJSON(reply.Payload, &ack) != nil || !ack.BenchPaused {
+	// Reassert a stronger request if it was interrupted before reaching the Pi.
+	needPause := c.paused.Load() && (c.telemetry == nil || !c.telemetry.BenchPaused)
+	if action == "reset" && needPause {
+		if ack, err := c.safetyExchange(ctx, "pause"); err != nil || !ack.BenchPaused {
 			fail()
 			return protocol.Receipt{}, ErrLink
 		}
-		c.epoch, c.tick, c.anchor = ack.Epoch, reply.TickMS, sent
 		c.pauseStatus = "confirmed"
-		c.record("safety_receipt", &ack)
 	}
-	// A newer Pause may supersede an E-stop exchange before it reached the Pi.
-	// Propagate that stronger local latch first; Pause must never suppress it.
-	if action == "pause" && c.inhibited.Load() && (c.telemetry == nil || !c.telemetry.BenchEstop) {
-		priority, err := c.packet(protocol.Safety, protocol.SafetyPayload{Action: "estop", Epoch: c.epoch})
-		if err != nil {
-			fail()
-			return protocol.Receipt{}, err
-		}
-		reply, sent, err := c.exchange(ctx, priority, protocol.SafetyAck, 200*time.Millisecond, true)
-		if err != nil {
-			c.estopStatus = "unknown"
-			fail()
-			return protocol.Receipt{}, err
-		}
-		var ack protocol.Receipt
-		if protocol.DecodeJSON(reply.Payload, &ack) != nil || !ack.BenchEstop {
+	if action != "estop" && (urgent || (action == "reset" && !espEstopped)) &&
+		c.inhibited.Load() && (c.telemetry == nil || !c.telemetry.BenchEstop) {
+		if ack, err := c.safetyExchange(ctx, "estop"); err != nil || !ack.BenchEstop {
 			c.estopStatus = "unknown"
 			fail()
 			return protocol.Receipt{}, ErrLink
 		}
-		c.epoch = ack.Epoch
-		c.tick = reply.TickMS
-		c.anchor = sent
 		c.estopStatus = "confirmed"
-		c.record("safety_receipt", &ack)
 	}
-	p, err := c.packet(protocol.Safety, protocol.SafetyPayload{Action: action, Epoch: c.epoch})
+	if action != "estop" && action != "disarm" && c.disarmPending.Load() {
+		if ack, err := c.safetyExchange(ctx, "disarm"); err != nil || !ack.BenchPaused {
+			fail()
+			return protocol.Receipt{}, ErrLink
+		}
+		c.controlMu.Lock()
+		if generation == c.generation.Load() {
+			c.disarmPending.Store(false)
+		}
+		c.controlMu.Unlock()
+		needPause = false
+	}
+	if action == "mode_manual" && needPause {
+		if ack, err := c.safetyExchange(ctx, "pause"); err != nil || !ack.BenchPaused {
+			fail()
+			return protocol.Receipt{}, ErrLink
+		}
+	}
+	receipt, err := c.safetyExchange(ctx, action)
 	if err != nil {
 		fail()
 		return protocol.Receipt{}, err
 	}
-	r, sent, err := c.exchange(ctx, p, protocol.SafetyAck, 200*time.Millisecond, true)
-	if err != nil {
-		fail()
-		return protocol.Receipt{}, err
-	}
-	var receipt protocol.Receipt
-	if protocol.DecodeJSON(r.Payload, &receipt) != nil {
-		fail()
-		return protocol.Receipt{}, ErrLink
-	}
-	c.tick = r.TickMS
-	c.anchor = sent
-	c.epoch = receipt.Epoch
 	c.controlMu.Lock()
 	defer c.controlMu.Unlock()
+	if generation != c.generation.Load() {
+		return protocol.Receipt{}, ErrLink
+	}
+	if action == "disarm" && receipt.BenchPaused {
+		c.disarmPending.Store(false)
+	}
+	if action == "mode_manual" {
+		c.modeRequested, c.modeStatus = "manual", "confirmed"
+		if receipt.Mode != "manual" || receipt.Status == protocol.StatusRejected {
+			c.modeStatus = "unknown"
+		}
+	}
 	if receipt.BenchEstop {
 		c.inhibited.Store(true)
 		c.estopStatus = "confirmed"
@@ -762,9 +958,33 @@ func (c *Client) Safety(ctx context.Context, action string) (protocol.Receipt, e
 	} else if action == "resume" && receipt.Status == protocol.StatusQueued && generation == c.generation.Load() {
 		c.paused.Store(false)
 		c.pauseStatus = "clear"
-	} else if action == "pause" {
+	} else if action == "pause" || action == "disarm" {
 		c.pauseStatus = "unknown"
 	}
+	return receipt, nil
+}
+
+func (c *Client) safetyExchange(ctx context.Context, action string) (protocol.Receipt, error) {
+	kind, ack := protocol.Safety, protocol.SafetyAck
+	var payload any = protocol.SafetyPayload{Action: action, Epoch: c.epoch}
+	if action == "mode_manual" {
+		kind, ack = protocol.Mode, protocol.ModeAck
+		payload = protocol.ModePayload{Mode: "manual", Epoch: c.epoch}
+	}
+	p, err := c.packet(kind, payload)
+	if err != nil {
+		return protocol.Receipt{}, err
+	}
+	r, _, received, err := c.exchange(ctx, p, ack, 200*time.Millisecond, true)
+	if err != nil {
+		c.expireSession()
+		return protocol.Receipt{}, err
+	}
+	var receipt protocol.Receipt
+	if protocol.DecodeJSON(r.Payload, &receipt) != nil {
+		return protocol.Receipt{}, ErrLink
+	}
+	c.epoch, c.tick, c.replyAt = receipt.Epoch, r.TickMS, received
 	c.record("safety_receipt", &receipt)
 	return receipt, nil
 }

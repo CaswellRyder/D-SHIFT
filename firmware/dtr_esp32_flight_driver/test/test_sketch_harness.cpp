@@ -1,0 +1,230 @@
+// Compiles the real .ino as C++ against test/arduino_shim and drives it as the
+// Pi master would. Built twice: -DDTR_BENCH_DRY_RUN=0 and =1.
+#include "Arduino.h"
+#include "Wire.h"
+
+#include "../dtr_esp32_flight_driver.ino"
+
+#include <cstdio>
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      ++g_failures;                                               \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+    }                                                             \
+  } while (0)
+
+using namespace dtr;
+
+static uint16_t g_seq = 0;
+static uint16_t g_e2seq = 0;
+static const uint32_t kSession = 0x2468ACE1u;
+
+static void master_e1(uint32_t epoch, Mode mode, uint8_t flags, int up = 0, uint8_t ttl = 0) {
+  E1Frame e;
+  e.session = kSession;
+  e.seq = ++g_seq;
+  e.control_epoch = epoch;
+  e.requested_mode = static_cast<uint8_t>(mode);
+  e.flags = flags;
+  e.ttl_10ms = ttl;
+  e.up_milli = static_cast<int16_t>(up);
+  uint8_t f[kFrameSize];
+  encode_e1(e, f);
+  Wire.master_write(f, kFrameSize);
+}
+
+static void master_e2_track(uint32_t epoch) {
+  E2Frame g;
+  g.session = kSession;
+  g.seq = ++g_e2seq;
+  g.cmd = static_cast<uint8_t>(Cmd::TRACK);
+  g.label = 1;
+  g.flags = E2_YAW_VALID | E2_FOLLOW_FRESH;
+  g.control_epoch_low = static_cast<uint8_t>(epoch);
+  g.yaw_cd = 300;
+  g.age_ms = 20;
+  uint8_t f[kFrameSize];
+  encode_e2(g, f);
+  Wire.master_write(f, kFrameSize);
+}
+
+static E3Frame master_read() {
+  const std::vector<uint8_t> r = Wire.master_read();
+  E3Frame s;
+  CHECK(r.size() == kFrameSize);
+  CHECK(r.size() == kFrameSize && decode_e3(r.data(), s));
+  return s;
+}
+
+// One Pi cycle (50 ms): write E1 (+E2), let the sketch loop run, read E3.
+static E3Frame cycle(uint32_t epoch, Mode mode, uint8_t flags, int up = 0, uint8_t ttl = 0, bool e2 = false) {
+  master_e1(epoch, mode, flags, up, ttl);
+  if (e2) master_e2_track(epoch);
+  loop();
+  const E3Frame s = master_read();
+  while (millis() % 50 != 0) loop();
+  return s;
+}
+
+[[maybe_unused]] static uint32_t duty(int pin) { return shim::ledc_duty[static_cast<uint8_t>(pin)]; }
+
+int main() {
+  shim::pin_level[static_cast<uint8_t>(ENABLE_PIN)] = HIGH;  // switch open
+  setup();
+  CHECK(Wire.began && Wire.receive_before_begin && Wire.request_before_begin);
+  CHECK(Wire.slave_address == 0x42 && Wire.sda_pin == 5 && Wire.scl_pin == 6 && Wire.hz == 100000);
+  CHECK(shim::pin_mode[static_cast<uint8_t>(ENABLE_PIN)] == INPUT_PULLUP);
+#if DTR_BENCH_DRY_RUN
+  CHECK(shim::ledc_attach_calls == 0 && shim::ledc_write_calls == 0);
+  CHECK(Serial.output.find("DRY RUN") != std::string::npos);
+#else
+  CHECK(shim::ledc_attach_calls == 4);
+  for (int pin : {1, 2, 4, 7}) CHECK(shim::ledc_attached[static_cast<uint8_t>(pin)] && duty(pin) == 819);
+#endif
+
+  E3Frame s = master_read();
+  CHECK(s.actual_mode == static_cast<uint8_t>(Mode::PAUSE) && s.ack_result == 0 && !(s.flags & E3_PHYSICAL_ENABLE));
+
+  shim::pin_level[static_cast<uint8_t>(ENABLE_PIN)] = LOW;  // close D9
+  s = cycle(1, Mode::PAUSE, E1_SESSION_SYNC);
+  CHECK(s.session == kSession && s.ack_result == static_cast<uint8_t>(AckResult::APPLIED));
+  CHECK(s.flags & E3_PHYSICAL_ENABLE);
+  // SESSION_SYNC disarmed: an ARM_HOLD carried straight across it is ignored.
+  for (int i = 0; i < 44; ++i) {
+    s = cycle(2, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID | E1_ARM_HOLD, 0, 20);
+  }
+  CHECK(!(s.flags & E3_ARMED) && arbiter.need_arm_release());
+  s = cycle(2, Mode::MANUAL, 0);  // ARM released
+  CHECK(!arbiter.need_arm_release());
+  for (int i = 0; i < 44; ++i) {
+    s = cycle(2, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID | E1_ARM_HOLD, 0, 20);
+  }
+  CHECK(s.flags & E3_ARMED);
+  for (int i = 0; i < 8; ++i) s = cycle(2, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID, 600, 20);
+  CHECK((s.flags & E3_MANUAL_FRESH) && s.ack_result == static_cast<uint8_t>(AckResult::APPLIED));
+#if DTR_BENCH_DRY_RUN
+  CHECK(shim::ledc_write_calls == 0 && hal.last.m[MOTOR_LEFT] == 600);
+#else
+  CHECK(duty(1) == duty_for_pulse_us(pulse_us_for(600)) && duty(2) == duty(1) && duty(4) == 819);
+#endif
+
+  // AUTO with live vision, then instant manual takeover.
+  s = cycle(3, Mode::MANUAL, 0, 0, 0, true);
+  s = cycle(3, Mode::AUTO, 0, 0, 0, true);
+  s = cycle(3, Mode::AUTO, 0, 0, 0, true);
+  CHECK(s.actual_mode == static_cast<uint8_t>(Mode::AUTO) && s.owner == static_cast<uint8_t>(Owner::VISION));
+  CHECK(s.ack_magic == kMagicE2 && s.ack_result == static_cast<uint8_t>(AckResult::APPLIED));
+  s = cycle(4, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID, 200, 20);
+  CHECK(s.actual_mode == static_cast<uint8_t>(Mode::MANUAL) && (s.flags & E3_ARMED));
+
+  // Serial monitor: status works; there is no way to arm or resume from serial.
+  Serial.output.clear();
+  Serial.feed("status\nverbose on\narm\nresume\n");
+  loop();
+  CHECK(Serial.output.find("DTR mode=MANUAL") != std::string::npos);
+  CHECK(Serial.output.find("verbose on") != std::string::npos);
+  CHECK(Serial.output.find("commands:") != std::string::npos);
+  // A full serial buffer never blocks: lines are dropped instead.
+  Serial.write_room = 0;
+  Serial.output.clear();
+  Serial.feed("status\n");
+  loop();
+  CHECK(Serial.output.empty());
+  Serial.write_room = 4096;
+
+  // E-stop takes effect inside the same loop() that drains the frame.
+  for (int i = 0; i < 5; ++i) s = cycle(4, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID, 800, 20);
+  master_e1(4, Mode::ESTOP, 0);
+  loop();
+  s = master_read();
+  CHECK(s.actual_mode == static_cast<uint8_t>(Mode::ESTOP) && !(s.flags & E3_ARMED));
+#if DTR_BENCH_DRY_RUN
+  CHECK(hal.last.zero());
+#else
+  for (int pin : {1, 2, 4, 7}) CHECK(duty(pin) == 819);
+#endif
+
+  // RX ring overflow: newest frames dropped and counted; the sticky E-stop bit survives.
+  uint32_t faults_before = arbiter.rx_faults();
+  for (int i = 0; i < 6; ++i) master_e1(4, Mode::PAUSE, 0);
+  loop();
+  CHECK(arbiter.rx_faults() == faults_before + 2);
+  shim::now_ms += 1;
+  master_e1(5, Mode::PAUSE, E1_RESET_ESTOP);
+  loop();
+  CHECK(!arbiter.estop_latched());
+  for (int i = 0; i < 4; ++i) master_e1(5, Mode::PAUSE, 0);
+  master_e1(5, Mode::ESTOP, 0);  // dropped by the full ring...
+  loop();
+  CHECK(arbiter.estop_latched());  // ...but latched through the sticky bit
+
+  // D9 opened: hard cut.
+  shim::pin_level[static_cast<uint8_t>(ENABLE_PIN)] = HIGH;
+  loop();
+  CHECK(!(master_read().flags & E3_PHYSICAL_ENABLE));
+
+  // Wrong-length write is a counted fault, not a crash.
+  faults_before = arbiter.rx_faults();
+  uint8_t shortFrame[3] = {0xE1, 2, 0};
+  Wire.master_write(shortFrame, sizeof(shortFrame));
+  loop();
+  CHECK(arbiter.rx_faults() == faults_before + 1);
+
+#if !DTR_BENCH_DRY_RUN
+  // ---- LEDC failures (real HAL only) ----
+  // Re-arm and fly: close D9, reset the E-stop, release, hold ARM, lift.
+  shim::pin_level[static_cast<uint8_t>(ENABLE_PIN)] = LOW;
+  s = cycle(6, Mode::PAUSE, E1_RESET_ESTOP);
+  CHECK(!(s.flags & E3_ESTOP_LATCHED));
+  s = cycle(7, Mode::MANUAL, 0);
+  for (int i = 0; i < 44; ++i) s = cycle(7, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID | E1_ARM_HOLD, 0, 20);
+  CHECK(s.flags & E3_ARMED);
+  for (int i = 0; i < 8; ++i) s = cycle(7, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID, 600, 20);
+  CHECK(duty(1) == duty_for_pulse_us(pulse_us_for(600)) && outputsReady && !hal.hwFault());
+
+  // (a) A throttle write fails but the idle fallback succeeds: every channel
+  // idles, arming is inhibited, no hardware fault.
+  const uint32_t idle = duty_for_pulse_us(PWM_MIN_US);
+  shim::ledc_write_hook = [idle](uint8_t pin, uint32_t d) { return !(pin == 2 && d != idle); };
+  Serial.output.clear();
+  cycle(7, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID, 700, 20);
+  s = master_read();
+  CHECK(!outputsReady && !(s.flags & E3_ARMED) && !hal.hwFault());
+  for (int pin : {1, 2, 4, 7}) CHECK(duty(pin) == idle && shim::ledc_attached[static_cast<uint8_t>(pin)]);
+  CHECK(Serial.output.find("PWM write failed") != std::string::npos);
+  for (int i = 0; i < 44; ++i) s = cycle(8, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID | E1_ARM_HOLD, 0, 20);
+  CHECK(!(s.flags & E3_ARMED));  // never re-arms until restart
+
+  // (b) The idle write itself fails on one channel: that pin is detached and
+  // held LOW, hw_fault latches and the serial status reports it.
+  shim::ledc_write_hook = [](uint8_t pin, uint32_t) { return pin != 4; };
+  const uint32_t detaches = shim::ledc_detach_calls;
+  Serial.output.clear();
+  for (int i = 0; i < 3; ++i) cycle(8, Mode::MANUAL, 0);
+  CHECK(hal.hwFault() && !outputsReady && shim::ledc_detach_calls == detaches + 1);
+  CHECK(!shim::ledc_attached[4] && shim::pin_mode[4] == OUTPUT && shim::pin_out.count(4) && shim::pin_out[4] == LOW);
+  for (int pin : {1, 2, 7}) CHECK(duty(pin) == idle && shim::ledc_attached[static_cast<uint8_t>(pin)]);
+  CHECK(Serial.output.find("hw_fault=1") != std::string::npos);
+  CHECK(!hal.disable() && hal.last.zero());  // never reported as cleanly idle
+  shim::ledc_write_hook = nullptr;            // even if LEDC recovers, the fault stays latched
+  CHECK(!hal.disable() && hal.hwFault());
+  Serial.output.clear();
+  Serial.feed("status\n");
+  loop();
+  CHECK(Serial.output.find("hwf=1") != std::string::npos && Serial.output.find("ready=0") != std::string::npos);
+#else
+  Serial.output.clear();
+  Serial.feed("status\n");
+  loop();
+  CHECK(Serial.output.find("hwf=0") != std::string::npos);
+#endif
+
+  std::printf("sketch harness (DTR_BENCH_DRY_RUN=%d): %d checks, %d failures\n", DTR_BENCH_DRY_RUN, g_checks,
+              g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

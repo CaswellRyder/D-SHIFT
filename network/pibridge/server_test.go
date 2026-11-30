@@ -43,26 +43,26 @@ func activate(t *testing.T, s *Server, now uint64) protocol.SessionID {
 	if w == nil {
 		t.Fatal("welcome")
 	}
-	if s.Handle(packet(protocol.Poll, w.Session, 1, now, struct{}{}), addr, now) == nil {
+	if s.Handle(packet(protocol.Poll, w.Session, 1, now, protocol.PollPayload{}), addr, now) == nil {
 		t.Fatal("activate")
 	}
 	return w.Session
 }
 func TestFSMFreshnessExpiryAndBusy(t *testing.T) {
 	r := &recording{ok: true}
-	s := NewServer(r, nil)
+	s := NewUnpausedBenchServer(r, nil)
 	id := activate(t, s, 10)
 	m := packet(protocol.Manual, id, 1, 10, protocol.ManualPayload{Hold: true, Forward: .5})
 	if s.Handle(m, addr, 11) == nil {
 		t.Fatal("manual")
 	}
-	if s.Handle(packet(protocol.Poll, id, 2, 11, struct{}{}), netip.MustParseAddrPort("127.0.0.1:12001"), 12) != nil {
+	if s.Handle(packet(protocol.Poll, id, 2, 11, protocol.PollPayload{}), netip.MustParseAddrPort("127.0.0.1:12001"), 12) != nil {
 		t.Fatal("source binding")
 	}
-	if s.Handle(packet(protocol.Poll, id, 2, 1000, struct{}{}), addr, 12) != nil {
+	if s.Handle(packet(protocol.Poll, id, 2, 1000, protocol.PollPayload{}), addr, 12) != nil {
 		t.Fatal("future tick")
 	}
-	s.Handle(packet(protocol.Poll, id, 2, 100, struct{}{}), addr, 300)
+	s.Handle(packet(protocol.Poll, id, 2, 100, protocol.PollPayload{}), addr, 300)
 	s.Advance(311)
 	if s.manual.Hold || len(r.events) != 2 || r.events[1].Reason != "manual_expired" {
 		t.Fatal("poll renewed manual", r.events)
@@ -82,7 +82,7 @@ func TestFSMFreshnessExpiryAndBusy(t *testing.T) {
 	if s.Handle(p, addr, 314) != nil {
 		t.Fatal("conflicting sequence")
 	}
-	if s.Handle(packet(protocol.Poll, id, 3, 10, struct{}{}), addr, 400) != nil {
+	if s.Handle(packet(protocol.Poll, id, 3, 10, protocol.PollPayload{}), addr, 400) != nil {
 		t.Fatal("stale tick")
 	}
 }
@@ -93,11 +93,11 @@ func TestHelloCannotTakeover(t *testing.T) {
 	if w == nil {
 		t.Fatal("challenge")
 	}
-	if s.Handle(packet(protocol.Poll, w.Session, 2, 100, struct{}{}), addr, 101) != nil || s.session != id {
+	if s.Handle(packet(protocol.Poll, w.Session, 2, 100, protocol.PollPayload{}), addr, 101) != nil || s.session != id {
 		t.Fatal("takeover")
 	}
 	s.Advance(2000)
-	if s.Handle(packet(protocol.Poll, w.Session, 2, 2000, struct{}{}), addr, 2000) != nil {
+	if s.Handle(packet(protocol.Poll, w.Session, 2, 2000, protocol.PollPayload{}), addr, 2000) != nil {
 		t.Fatal("expired challenge")
 	}
 }
@@ -123,7 +123,7 @@ func TestJournalExclusiveAndFailure(t *testing.T) {
 		t.Fatal("not drained")
 	}
 	r := &recording{ok: false}
-	s := NewServer(r, nil)
+	s := NewUnpausedBenchServer(r, nil)
 	id := activate(t, s, 0)
 	a := s.Handle(packet(protocol.Manual, id, 1, 0, protocol.ManualPayload{Hold: true}), addr, 1)
 	var receipt protocol.Receipt
@@ -198,7 +198,7 @@ func TestUDPLocalhost(t *testing.T) {
 		}
 		client.SetDeadline(time.Now().Add(time.Second))
 		client.Write(wire)
-		b := make([]byte, 1200)
+		b := make([]byte, protocol.MaxDatagram+1)
 		n, e := client.Read(b)
 		if e != nil {
 			t.Fatal(e)
@@ -210,7 +210,7 @@ func TestUDPLocalhost(t *testing.T) {
 		return out
 	}
 	w := exchange(packet(protocol.Hello, protocol.SessionID{}, 0, 0, protocol.HelloPayload{Nonce: strings.Repeat("01", 16)}))
-	reply := exchange(packet(protocol.Poll, w.Session, 1, w.TickMS, struct{}{}))
+	reply := exchange(packet(protocol.Poll, w.Session, 1, w.TickMS, protocol.PollPayload{}))
 	if reply.Kind != protocol.TelemetryReply {
 		t.Fatal("telemetry")
 	}
@@ -278,7 +278,7 @@ func TestSourceFailureClearsPriorGeometry(t *testing.T) {
 
 func TestSafetyEpochLatchSessionAndReplay(t *testing.T) {
 	r := &recording{ok: true}
-	s := NewServer(r, nil)
+	s := NewUnpausedBenchServer(r, nil)
 	id := activate(t, s, 10)
 	safety := func(seq, tick uint64, action string, epoch uint64) *protocol.Packet {
 		return s.Handle(packet(protocol.Safety, id, seq, tick, protocol.SafetyPayload{Action: action, Epoch: epoch}), addr, tick)
@@ -328,7 +328,7 @@ func TestSafetyEpochLatchSessionAndReplay(t *testing.T) {
 
 func TestSafetyInhibitsWithFailedJournal(t *testing.T) {
 	r := &recording{ok: true}
-	s := NewServer(r, nil)
+	s := NewUnpausedBenchServer(r, nil)
 	id := activate(t, s, 10)
 	s.Handle(packet(protocol.Manual, id, 1, 10, protocol.ManualPayload{Hold: true}), addr, 10)
 	r.ok = false
@@ -353,7 +353,7 @@ func TestSafetyInhibitsWithFailedJournal(t *testing.T) {
 
 func TestPauseLatchRequiresRecordedResumeAndSurvivesSessions(t *testing.T) {
 	r := &recording{ok: true}
-	s := NewServer(r, nil)
+	s := NewUnpausedBenchServer(r, nil)
 	id := activate(t, s, 10)
 	send := func(seq, now uint64, action string, epoch uint64) protocol.Receipt {
 		t.Helper()
@@ -415,7 +415,7 @@ func TestPauseLatchRequiresRecordedResumeAndSurvivesSessions(t *testing.T) {
 }
 
 func TestEmergencyCutoffAlsoLatchesPauseUntilSeparateResume(t *testing.T) {
-	s := NewServer(&recording{ok: true}, nil)
+	s := NewUnpausedBenchServer(&recording{ok: true}, nil)
 	id := activate(t, s, 10)
 	out := s.Handle(packet(protocol.Safety, id, 1, 10, protocol.SafetyPayload{Action: "estop", Epoch: 0}), addr, 11)
 	var ack protocol.Receipt
@@ -426,5 +426,231 @@ func TestEmergencyCutoffAlsoLatchesPauseUntilSeparateResume(t *testing.T) {
 	protocol.DecodeJSON(out.Payload, &ack)
 	if ack.BenchEstop || !ack.BenchPaused {
 		t.Fatal("reset resumed input", ack)
+	}
+}
+
+func TestSafetyTowardStopAcceptsStaleOwnerEpoch(t *testing.T) {
+	for _, action := range []string{"estop", "pause", "stop", "disarm"} {
+		t.Run(action, func(t *testing.T) {
+			s := NewUnpausedBenchServer(&recording{ok: true}, nil)
+			s.epoch = 3
+			id := activate(t, s, 10)
+			req := packet(protocol.Safety, id, 1, 11, protocol.SafetyPayload{Action: action, Epoch: 1})
+			if out := s.Handle(req, netip.MustParseAddrPort("127.0.0.1:12001"), 11); out != nil || s.paused {
+				t.Fatal("non-owner could stop the session")
+			}
+			out := s.Handle(req, addr, 11)
+			var ack protocol.Receipt
+			if out == nil || protocol.DecodeJSON(out.Payload, &ack) != nil || ack.Status != protocol.StatusQueued ||
+				!ack.BenchPaused || ack.BenchEstop != (action == "estop") || ack.Epoch != 4 {
+				t.Fatal("stale epoch blocked owner safety action", ack)
+			}
+		})
+	}
+}
+
+func TestControllerOnlyEstopBlocksResumeAndCanBeReset(t *testing.T) {
+	s := NewServer(&recording{ok: true}, nil)
+	d := newMotorDevice(false)
+	d.flags = E3EstopLatched
+	link, err := newMotorLink(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer link.Close()
+	s.Motor = link
+	id := activate(t, s, 10)
+	link.cycle(time.Now())
+	<-d.writes
+	if !link.ESPEstopped() || s.estop {
+		t.Fatal("controller-only E-stop was not reported independently")
+	}
+	safety := func(seq uint64, action string, epoch uint64) protocol.Receipt {
+		t.Helper()
+		out := s.Handle(packet(protocol.Safety, id, seq, 10+seq, protocol.SafetyPayload{Action: action, Epoch: epoch}), addr, 10+seq)
+		var ack protocol.Receipt
+		if out == nil || protocol.DecodeJSON(out.Payload, &ack) != nil {
+			t.Fatal("missing receipt", action)
+		}
+		return ack
+	}
+	if got := safety(1, "resume", 1); got.Status != protocol.StatusRejected || !got.BenchPaused {
+		t.Fatal("Resume bypassed controller E-stop", got)
+	}
+	if got := safety(2, "reset", 0); got.Status != protocol.StatusRejected {
+		t.Fatal("old epoch cleared controller E-stop", got)
+	}
+	if got := safety(3, "reset", 1); got.Status != protocol.StatusQueued || got.BenchEstop || !got.BenchPaused {
+		t.Fatal("controller-only reset was rejected or unpaused the link", got)
+	}
+	if got := safety(4, "resume", 2); got.Status != protocol.StatusRejected {
+		t.Fatal("Resume cleared PAUSE before the controller acknowledged Reset", got)
+	}
+	link.cycle(time.Now())
+	frame := <-d.writes
+	if link.ESPEstopped() || frame[12] != ESPPause || frame[13] != E1ResetEstop {
+		t.Fatalf("RESET_ESTOP did not clear the controller latch: %x", frame)
+	}
+	if got := safety(5, "resume", 2); got.Status != protocol.StatusQueued || got.BenchPaused {
+		t.Fatal("separate Resume failed after controller reset", got)
+	}
+}
+
+func TestConnectedAutoPollKeepsSummaryWhenFullGeometryExceedsPayload(t *testing.T) {
+	value := .12345678901234567
+	age, frame, flag := 12., uint64(1234567), true
+	phase, goal, intent := "goal", "blue", "TRACK"
+	box, body := [4]float64{value, value, value, value}, [3]float64{value, value, value}
+	target := protocol.Target{Label: "red_balloon", Score: &value, Box: &box, BodyM: &body,
+		YawDeg: &value, ElevM: &value, TravelM: &value, AgeMS: &age}
+	avoid := target
+	avoid.Label = "blue_balloon"
+	vision := protocol.Vision{Source: "camera", Ready: true, AgeMS: &age, FrameSequence: &frame,
+		Phase: &phase, GoalColor: &goal, Intent: &intent, Fan: &flag, Target: &target, Avoid: &avoid, FPS: &value,
+		LensCalibrated: &flag, MountCalibrated: &flag, RangeQualified: true}
+	src := &Source{vision: vision, fetched: time.Now()}
+	s := NewUnpausedBenchServer(&recording{ok: true}, src)
+	d := newMotorDevice(false)
+	link, err := newMotorLink(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer link.Close()
+	s.Motor = link
+	id := activate(t, s, 10)
+	s.mode, s.autoConsented, s.epoch = "auto", true, 123
+	s.manual = protocol.ManualState{Received: true, Sequence: frame, Hold: true, Axes: &box}
+	s.mission = &protocol.MissionState{Sequence: frame, Status: protocol.StatusQueued}
+	battery := 12.6
+	motorAge := uint16(37)
+	link.status = &protocol.ESPStatus{
+		Connected: true, Mode: "auto", Owner: "vision", Armed: true, VisionFresh: true, PhysicalEnable: true,
+		E1AgeMS: &motorAge, E2AgeMS: &motorAge, LastE1Seq: 65533, LastE2Seq: 65534, AckMagic: "E2", AckSeq: 65534,
+		AckResult: "APPLIED", RejectReason: "NONE", BatteryV: &battery,
+	}
+	link.statusAt = time.Now()
+	link.busErrors, link.lastError = 123456, "E3 read after E2"
+	req := packet(protocol.Poll, id, 2, 11, protocol.PollPayload{AutoEpoch: &s.epoch})
+	full := response(protocol.TelemetryReply, req, 11, s.telemetry(11))
+	if full == nil {
+		t.Fatal("fixture did not serialize")
+	}
+	if len(full.Payload) <= protocol.MaxPayload {
+		t.Fatal("fixture did not exercise payload fallback", len(full.Payload))
+	}
+	out := s.Handle(req, addr, 11)
+	if out == nil {
+		t.Fatal("missing telemetry")
+	}
+	if _, err := protocol.Marshal(make([]byte, 32), *out); err != nil {
+		t.Fatalf("trimmed telemetry does not fit %d bytes: %d (%v)", protocol.MaxPayload, len(out.Payload), err)
+	}
+	var got protocol.Telemetry
+	if err := protocol.DecodeJSON(out.Payload, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Vision.Error != "" || !got.Vision.Ready || got.Vision.AgeMS == nil ||
+		got.Vision.Intent == nil || *got.Vision.Intent != intent || got.Vision.Phase == nil || *got.Vision.Phase != phase ||
+		got.Vision.FPS == nil || *got.Vision.FPS != .123 || got.Mission == nil || *got.Mission != *s.mission ||
+		got.Manual.Axes == nil || *got.Manual.Axes != ([4]float64{.123, .123, .123, .123}) ||
+		s.manual.Axes == nil || *s.manual.Axes != box || !got.ESPConnected || !got.AutoActive || got.ESPStatus == nil {
+		t.Fatalf("trimmed telemetry lost status (%d bytes): %s", len(out.Payload), out.Payload)
+	}
+	wantESP, _ := link.snapshot(time.Now())
+	wantESP.AgeMS = got.ESPStatus.AgeMS
+	wantJSON, _ := protocol.JSON(wantESP)
+	gotJSON, _ := protocol.JSON(got.ESPStatus)
+	if string(wantJSON) != string(gotJSON) {
+		t.Fatalf("controller status changed: got %s, want %s", gotJSON, wantJSON)
+	}
+	for _, pair := range [][2]*protocol.Target{{got.Vision.Target, &target}, {got.Vision.Avoid, &avoid}} {
+		gotJSON, _ := protocol.JSON(pair[0])
+		rounded := .123
+		want := protocol.Target{Label: pair[1].Label, Score: &rounded, YawDeg: &rounded,
+			ElevM: &rounded, TravelM: &rounded, AgeMS: &age}
+		wantJSON, _ := protocol.JSON(want)
+		if string(wantJSON) != string(gotJSON) || pair[1].Box == nil || pair[1].BodyM == nil {
+			t.Fatalf("target summary or source geometry changed: got %s, want %s", gotJSON, wantJSON)
+		}
+	}
+	if headroom := protocol.MaxPayload - len(out.Payload); headroom < 24 {
+		t.Fatalf("only %d bytes of telemetry headroom", headroom)
+	} else {
+		t.Logf("full payload %d bytes, reduced payload %d bytes, headroom %d bytes", len(full.Payload), len(out.Payload), headroom)
+	}
+}
+
+func TestAutoConsentFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		consentAt uint64
+		cutoff    uint64
+		withdraw  bool
+	}{
+		{"initial_deadline", 0, 320, false},
+		{"renewal_deadline", 25, 625, false},
+		{"explicit_withdrawal", 25, 30, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewServer(&recording{ok: true}, nil)
+			id := activate(t, s, 1)
+			s.Handle(packet(protocol.Safety, id, 1, 10, protocol.SafetyPayload{Action: "resume", Epoch: s.epoch}), addr, 10)
+			current := s.epoch
+			mode := packet(protocol.Mode, id, 1, 20, protocol.ModePayload{Mode: "auto", Epoch: current})
+			out := s.Handle(mode, addr, 20)
+			var receipt protocol.Receipt
+			if out == nil || protocol.DecodeJSON(out.Payload, &receipt) != nil || receipt.Mode != "auto" ||
+				receipt.Epoch != current+1 || receipt.Status != protocol.StatusQueued {
+				t.Fatal("AUTO request failed", receipt)
+			}
+			if replay := s.Handle(mode, addr, 21); replay == nil || string(out.Payload) != string(replay.Payload) {
+				t.Fatal("duplicate Mode receipt changed safety epoch")
+			}
+			if tc.consentAt != 0 {
+				p := packet(protocol.Poll, id, 2, tc.consentAt, protocol.PollPayload{AutoEpoch: &receipt.Epoch})
+				s.Handle(p, addr, tc.consentAt)
+			}
+			s.Advance(tc.cutoff - 1)
+			if s.mode != "auto" || s.autoConsented != (tc.consentAt != 0) || s.paused {
+				t.Fatal("AUTO disabled too early")
+			}
+			if tc.withdraw {
+				p := packet(protocol.Poll, id, 3, tc.cutoff, protocol.PollPayload{})
+				s.Handle(p, addr, tc.cutoff)
+			}
+			s.Advance(tc.cutoff)
+			if s.mode != "manual" || !s.paused || s.autoConsented || s.epoch != receipt.Epoch+1 {
+				t.Fatal("expired or withdrawn consent left AUTO active")
+			}
+		})
+	}
+}
+
+func TestModeSafetyTakeoverSurvivesJournalFailure(t *testing.T) {
+	r := &recording{ok: true}
+	s := NewServer(r, nil)
+	id := activate(t, s, 1)
+	s.Handle(packet(protocol.Safety, id, 1, 5, protocol.SafetyPayload{Action: "resume", Epoch: s.epoch}), addr, 5)
+	s.Handle(packet(protocol.Manual, id, 1, 9, protocol.ManualPayload{Epoch: s.epoch, Forward: .2, Hold: true}), addr, 9)
+	out := s.Handle(packet(protocol.Mode, id, 1, 10, protocol.ModePayload{Mode: "auto", Epoch: s.epoch}), addr, 10)
+	var receipt protocol.Receipt
+	if out == nil || protocol.DecodeJSON(out.Payload, &receipt) != nil || receipt.Status != protocol.StatusRejected || !s.manual.Hold {
+		t.Fatal("held input should reject AUTO", receipt)
+	}
+	s.Handle(packet(protocol.Manual, id, 2, 11, protocol.ManualPayload{Epoch: s.epoch}), addr, 11)
+	s.Handle(packet(protocol.Mode, id, 2, 12, protocol.ModePayload{Mode: "auto", Epoch: s.epoch}), addr, 12)
+	if s.mode != "auto" {
+		t.Fatal("did not enter pending AUTO")
+	}
+	before := s.epoch
+	r.busy = true // Fail enqueue without making the recorder unhealthy before Handle.
+	out = s.Handle(packet(protocol.Mode, id, 3, 13, protocol.ModePayload{Mode: "manual", Epoch: 1}), addr, 13)
+	if out == nil || protocol.DecodeJSON(out.Payload, &receipt) != nil || receipt.Status != protocol.StatusBusy ||
+		s.mode != "manual" || s.paused || s.epoch != before+1 {
+		t.Fatal("failed journal blocked safety-class MANUAL", receipt)
+	}
+	out = s.Handle(packet(protocol.Safety, id, 2, 14, protocol.SafetyPayload{Action: "disarm", Epoch: 1}), addr, 14)
+	if out == nil || protocol.DecodeJSON(out.Payload, &receipt) != nil || !s.paused || s.disarmEpoch != s.epoch {
+		t.Fatal("failed journal blocked disarm", receipt)
 	}
 }

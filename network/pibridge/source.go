@@ -15,12 +15,14 @@ import (
 )
 
 type Source struct {
-	temp    *float64
-	mu      sync.RWMutex
-	vision  protocol.Vision
-	fetched time.Time
-	client  *http.Client
-	URL     string
+	temp     *float64
+	fetchMu  sync.Mutex
+	guidance GuidanceSnapshot
+	mu       sync.RWMutex
+	vision   protocol.Vision
+	fetched  time.Time
+	client   *http.Client
+	URL      string
 }
 
 func NewSource(raw string) (*Source, error) {
@@ -32,11 +34,19 @@ func NewSource(raw string) (*Source, error) {
 	if e != nil || !a.IsLoopback() || u.Scheme != "http" || u.User != nil || u.Fragment != "" {
 		return nil, errors.New("source must be literal loopback HTTP")
 	}
-	return &Source{URL: raw, client: &http.Client{Timeout: 400 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect forbidden") }}, vision: protocol.Vision{Source: "unavailable", Error: "unavailable"}}, nil
+	return &Source{URL: raw, client: &http.Client{Timeout: 350 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect forbidden") }}, vision: protocol.Vision{Source: "unavailable", Error: "unavailable"}}, nil
 }
 func (s *Source) Run(ctx context.Context) {
+	s.run(ctx, 200*time.Millisecond)
+}
+
+func (s *Source) RunFlight(ctx context.Context) {
+	s.run(ctx, 100*time.Millisecond)
+}
+
+func (s *Source) run(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
 	s.Fetch(ctx)
-	t := time.NewTicker(500 * time.Millisecond)
 	defer t.Stop()
 	for {
 		select {
@@ -48,7 +58,10 @@ func (s *Source) Run(ctx context.Context) {
 	}
 }
 func (s *Source) Fetch(ctx context.Context) {
+	s.fetchMu.Lock()
+	defer s.fetchMu.Unlock()
 	start := time.Now()
+	var guidance GuidanceSnapshot
 	v := protocol.Vision{Source: "unavailable", Error: "source_error"}
 	req, e := http.NewRequestWithContext(ctx, "GET", s.URL, nil)
 	if e == nil {
@@ -61,17 +74,18 @@ func (s *Source) Fetch(ctx context.Context) {
 			if len(b) > 2*1024*1024 {
 				v.Error = "size_limit"
 			} else if e == nil && r.StatusCode == 200 {
-				v = Normalize(b)
+				v, guidance = normalize(b, start)
 				if v.AgeMS != nil {
 					*v.AgeMS += float64(time.Since(start).Milliseconds())
 				}
 			}
 		}
 	}
+	fetched, temp := time.Now(), cpuTemp()
 	s.mu.Lock()
-	s.vision = v
-	s.temp = cpuTemp()
-	s.fetched = time.Now()
+	s.vision, s.guidance = v, guidance
+	s.temp = temp
+	s.fetched = fetched
 	s.mu.Unlock()
 }
 func (s *Source) Snapshot(now time.Time) protocol.Vision {
@@ -156,10 +170,15 @@ func target(x any) *protocol.Target {
 	return t
 }
 func Normalize(raw []byte) protocol.Vision {
+	v, _ := normalize(raw, time.Time{})
+	return v
+}
+
+func normalize(raw []byte, started time.Time) (protocol.Vision, GuidanceSnapshot) {
 	v := protocol.Vision{Source: "unavailable", Error: "source_error"}
 	var m map[string]any
 	if json.Unmarshal(raw, &m) != nil {
-		return v
+		return v, GuidanceSnapshot{}
 	}
 	if s := str(m["source"]); s != nil {
 		v.Source = *s
@@ -172,7 +191,7 @@ func Normalize(raw []byte) protocol.Vision {
 	v.GoalColor = str(m["goal_color"])
 	if e := str(m["error"]); e != nil && *e != "" {
 		v.Error = "source_error"
-		return v
+		return v, GuidanceSnapshot{}
 	}
 	v.Error = ""
 	if n := number(m["frame_seq"]); n != nil && *n >= 0 && math.Trunc(*n) == *n && *n < 1<<63 {
@@ -197,6 +216,7 @@ func Normalize(raw []byte) protocol.Vision {
 		}
 	}
 	v.Intent = str(draft["intent"])
+	v.Fan = boolean(draft["fan_request"])
 	v.Target = target(coords["target"])
 	v.Avoid = target(coords["avoid"])
 	selected := v.Target
@@ -219,5 +239,5 @@ func Normalize(raw []byte) protocol.Vision {
 		v.Avoid = nil
 		v.Error = "unavailable"
 	}
-	return v
+	return v, parseGuidance(v, obj(ft["outgoing"]), draft, started)
 }

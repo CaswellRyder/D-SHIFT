@@ -19,7 +19,7 @@ var errPacket = errors.New("invalid protocol packet")
 var errJSON = errors.New("invalid protocol JSON object")
 
 func Marshal(key []byte, p Packet) ([]byte, error) {
-	if len(key) != 32 || p.Kind < Hello || p.Kind > SafetyAck || p.Sequence > MaxSequence || len(p.Payload) > MaxPayload {
+	if len(key) != 32 || p.Kind < Hello || p.Kind > ModeAck || p.Sequence > MaxSequence || len(p.Payload) > MaxPayload {
 		return nil, errPacket
 	}
 	if err := validateJSON(p.Payload); err != nil {
@@ -46,7 +46,7 @@ func Unmarshal(key, raw []byte) (Packet, error) {
 		return p, errPacket
 	}
 	n := int(binary.LittleEndian.Uint16(raw[38:40]))
-	if string(raw[:4]) != "DTRG" || raw[4] != Version || Kind(raw[5]) < Hello || Kind(raw[5]) > SafetyAck || n != len(raw)-HeaderSize-TagSize || binary.LittleEndian.Uint64(raw[6:14]) > MaxSequence {
+	if string(raw[:4]) != "DTRG" || raw[4] != Version || Kind(raw[5]) < Hello || Kind(raw[5]) > ModeAck || n != len(raw)-HeaderSize-TagSize || binary.LittleEndian.Uint64(raw[6:14]) > MaxSequence {
 		return p, errPacket
 	}
 	mac := hmac.New(sha256.New, key)

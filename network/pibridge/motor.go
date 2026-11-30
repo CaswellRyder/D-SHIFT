@@ -10,22 +10,49 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"dtr.local/link/protocol"
 )
 
-const motorPeriod = 50 * time.Millisecond
-const motorInputLease = 100 * time.Millisecond
+const (
+	motorPeriod            = 50 * time.Millisecond
+	motorProbePeriod       = time.Second
+	motorStatusLease       = 300 * time.Millisecond
+	maxTransientE1Failures = 3
+)
+
+type motorIntent struct {
+	epoch                               uint64
+	mode                                uint8
+	hold, armHold, guidance             bool
+	axes                                [4]float64
+	manualDeadline, controlDeadline     time.Time
+	estopEpoch, resetEpoch, disarmEpoch uint64
+}
 
 type MotorLink struct {
-	device     io.ReadWriteCloser
-	session    uint32
-	seq        uint16
-	mu         sync.Mutex
-	hold       bool
-	axes       [4]float64
-	updated    time.Time
-	faulted    bool
-	lastStatus string
-	lastOK     time.Time
+	device                        io.ReadWriteCloser
+	source                        *Source
+	session                       uint32
+	e1Seq, e2Seq                  uint16
+	nextProbe                     time.Time
+	synced                        bool
+	e1Failures                    int
+	estopAck, resetAck, disarmAck uint64
+	estopAttempt, disarmAttempt   uint64
+	staleDisarmEpoch              uint64
+
+	mu                sync.Mutex
+	intent            motorIntent
+	faultHold         bool
+	espEstopped       bool
+	status            *protocol.ESPStatus
+	statusAt          time.Time
+	busErrors         uint64
+	lastError         string
+	syncBarrierEpoch  uint64
+	pauseBarrierEpoch uint64
+
 	wake       chan struct{}
 	closed     chan struct{}
 	closeOnce  sync.Once
@@ -34,14 +61,17 @@ type MotorLink struct {
 
 func newMotorLink(device io.ReadWriteCloser) (*MotorLink, error) {
 	var nonce [4]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return nil, err
+	for {
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return nil, err
+		}
+		if session := binary.LittleEndian.Uint32(nonce[:]); session != 0 {
+			return &MotorLink{
+				device: device, session: session, intent: motorIntent{mode: ESPPause, epoch: 1},
+				wake: make(chan struct{}, 1), closed: make(chan struct{}),
+			}, nil
+		}
 	}
-	session := binary.LittleEndian.Uint32(nonce[:])
-	if session == 0 {
-		session = 1
-	}
-	return &MotorLink{device: device, session: session, lastStatus: "not_confirmed", wake: make(chan struct{}, 1), closed: make(chan struct{})}, nil
 }
 
 func (l *MotorLink) Close() error {
@@ -49,16 +79,17 @@ func (l *MotorLink) Close() error {
 	return l.closeError
 }
 
-// Update never waits for I2C. The worker keeps only the latest sampled intent.
-func (l *MotorLink) Update(hold bool, axes [4]float64) {
+// Update publishes the latest intent without waiting for the bus.
+func (l *MotorLink) Update(intent motorIntent) {
 	l.mu.Lock()
-	released := l.hold && !hold
-	l.hold, l.axes, l.updated = hold, axes, time.Now()
-	if !hold {
-		l.faulted = false
+	old := l.intent
+	l.intent = intent
+	if !intent.hold {
+		l.faultHold = false
 	}
 	l.mu.Unlock()
-	if released {
+	if intent.mode != old.mode || intent.epoch != old.epoch || (old.hold && !intent.hold) ||
+		intent.estopEpoch != old.estopEpoch || intent.disarmEpoch != old.disarmEpoch {
 		select {
 		case l.wake <- struct{}{}:
 		default:
@@ -66,8 +97,7 @@ func (l *MotorLink) Update(hold bool, axes [4]float64) {
 	}
 }
 
-// Run owns bus I/O. A blocked adapter cannot block UDP safety handling; the ESP
-// expires the last command independently. There is never an I/O goroutine queue.
+// Run is the sole owner of bus transactions.
 func (l *MotorLink) Run(ctx context.Context) {
 	ticker := time.NewTicker(motorPeriod)
 	defer ticker.Stop()
@@ -79,15 +109,7 @@ func (l *MotorLink) Run(ctx context.Context) {
 			return
 		default:
 		}
-		l.mu.Lock()
-		hold := l.hold && !l.faulted && time.Since(l.updated) < motorInputLease
-		axes := l.axes
-		l.mu.Unlock()
-		if err := l.send(hold, axes); err != nil && hold {
-			l.mu.Lock()
-			l.faulted = true
-			l.mu.Unlock()
-		}
+		l.cycle(time.Now())
 		select {
 		case <-ctx.Done():
 			return
@@ -99,102 +121,295 @@ func (l *MotorLink) Run(ctx context.Context) {
 	}
 }
 
-func crc8b(b []byte) byte {
-	var crc byte
-	for _, v := range b {
-		crc ^= v
-		for i := 0; i < 8; i++ {
-			if crc&0x80 != 0 {
-				crc = (crc << 1) ^ 7
-			} else {
-				crc <<= 1
+func remainingTTL(deadline, now time.Time) uint8 {
+	steps := deadline.Sub(now.Add(20*time.Millisecond)) / (10 * time.Millisecond)
+	return uint8(max(0, min(30, steps)))
+}
+
+func (l *MotorLink) cycle(now time.Time) {
+	l.mu.Lock()
+	intent, faultHold := l.intent, l.faultHold
+	l.mu.Unlock()
+	estop := intent.estopEpoch > l.estopAck
+	reset := intent.resetEpoch > l.resetAck && intent.mode != ESPEstop
+	disarm := intent.disarmEpoch > l.disarmAck
+	urgent := (estop && intent.estopEpoch != l.estopAttempt) || (disarm && intent.disarmEpoch != l.disarmAttempt)
+	if now.Before(l.nextProbe) && !urgent {
+		return
+	}
+	l.e1Seq++
+	e := E1{Session: l.session, Seq: l.e1Seq, ControlEpoch: uint32(intent.epoch), Mode: intent.mode}
+	syncing := !l.synced
+	switch {
+	case syncing:
+		e.Mode, e.Flags = ESPPause, E1SessionSync
+		if estop {
+			e.ControlEpoch = uint32(intent.estopEpoch)
+		} else if reset {
+			e.ControlEpoch = uint32(intent.resetEpoch - 1)
+		} else if disarm {
+			// Sync can latch PAUSE. Keep the disarm epoch even if the
+			// controller is already newer and rejects this frame as stale.
+			e.ControlEpoch = uint32(intent.disarmEpoch)
+		}
+		if estop || intent.mode == ESPEstop {
+			e.Mode = ESPEstop
+		}
+		if disarm {
+			e.Flags |= E1DisarmRequest
+		}
+	case estop || intent.mode == ESPEstop:
+		e.Mode = ESPEstop
+		if estop {
+			e.ControlEpoch = uint32(intent.estopEpoch)
+		}
+		if disarm {
+			e.Flags |= E1DisarmRequest
+		}
+	case reset:
+		e.Mode, e.Flags = ESPPause, E1ResetEstop
+		e.ControlEpoch = uint32(intent.resetEpoch)
+		if disarm {
+			e.Flags |= E1DisarmRequest
+		}
+	case disarm:
+		e.Mode, e.Flags = ESPPause, E1DisarmRequest
+		if l.staleDisarmEpoch != intent.disarmEpoch {
+			e.ControlEpoch = uint32(intent.disarmEpoch)
+		}
+		if intent.epoch > intent.disarmEpoch && intent.mode > ESPPause && now.Before(intent.controlDeadline) {
+			// A newer Resume must get its own epoch. Send neutral MANUAL
+			// with DISARM_REQ so this frame cannot latch PAUSE at that epoch.
+			e.Mode = ESPManual
+		}
+	case !now.Before(intent.controlDeadline):
+		e.Mode = ESPPause
+	case e.Mode == ESPManual && intent.hold && !faultHold:
+		if ttl := remainingTTL(intent.manualDeadline, now); ttl != 0 {
+			e.TTL10MS = ttl
+			e.Flags = E1Deadman | E1ManualAxesValid
+			if intent.armHold {
+				e.Flags |= E1ArmHold
+			}
+			for i, axis := range intent.axes {
+				e.Axes[i] = int16(math.Round(axis * 1000))
 			}
 		}
 	}
-	return crc
-}
-func milli(v float64) int16 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0
+	if e.Mode == ESPEstop {
+		l.estopAttempt = intent.estopEpoch
 	}
-	return int16(math.Round(math.Max(-1, math.Min(1, v)) * 1000))
-}
-func motorPacket(session uint32, seq uint16, hold bool, axes [4]float64) [24]byte {
-	var p [24]byte
-	p[0], p[1], p[11] = 0xE1, 1, 20
-	binary.LittleEndian.PutUint32(p[2:], session)
-	binary.LittleEndian.PutUint16(p[6:], seq)
-	if hold {
-		p[10] = 3
-		for i, a := range axes {
-			binary.LittleEndian.PutUint16(p[12+2*i:], uint16(milli(a)))
+	if e.Flags&E1DisarmRequest != 0 {
+		l.disarmAttempt = intent.disarmEpoch
+	}
+	frame, err := EncodeE1(e)
+	if err == nil {
+		err = l.write(frame)
+	}
+	if err != nil {
+		l.failedE1("E1 write", now)
+		return
+	}
+	e1, err := l.read(MagicE1, e.Seq)
+	if err != nil {
+		l.failedE1("E3 read after E1", now)
+		return
+	}
+	l.e1Failures = 0
+	l.synced = !(e1.AckResult == AckRejected && e1.RejectReason == rejectSession)
+	l.nextProbe = time.Time{}
+	if !l.synced {
+		l.nextProbe = now.Add(motorProbePeriod)
+	}
+	if e.Mode == ESPEstop && e1.AckResult != AckRejected && e1.Flags&E3EstopLatched != 0 {
+		l.estopAck = intent.estopEpoch
+	}
+	if e.Flags&E1ResetEstop != 0 && e1.AckResult != AckRejected && e1.Flags&E3EstopLatched == 0 {
+		l.resetAck = intent.resetEpoch
+	}
+	if e.Flags&E1DisarmRequest != 0 {
+		// Firmware disarms after accepting the sequence, before checking
+		// whether the requested mode may exit PAUSE or E-stop.
+		if e1.LastE1Seq == e.Seq && e1.Flags&E3Armed == 0 {
+			l.disarmAck = intent.disarmEpoch
+		} else if e1.AckResult == AckRejected && e1.RejectReason == rejectEpoch && e.ControlEpoch == uint32(intent.disarmEpoch) {
+			l.staleDisarmEpoch = intent.disarmEpoch
 		}
 	}
-	p[23] = crc8b(p[:23])
-	return p
+	l.mu.Lock()
+	l.espEstopped = e1.Flags&E3EstopLatched != 0
+	l.mu.Unlock()
+	st := e1
+	if l.synced && e.Mode >= ESPManual && e.Flags&E1DisarmRequest == 0 &&
+		(e1.Mode == ESPManual || e1.Mode == ESPAuto) && intent.guidance && l.source != nil {
+		l.mu.Lock()
+		current := l.intent.epoch == intent.epoch && l.intent.mode == intent.mode
+		l.mu.Unlock()
+		fetched := time.Now()
+		if current && fetched.Before(intent.controlDeadline) {
+			g := l.source.Guidance(fetched)
+			if guidance, ok := g.motorFrame(fetched, l.session, l.e2Seq+1, e.ControlEpoch); ok {
+				l.e2Seq++
+				frame, err := EncodeE2(guidance)
+				if err == nil {
+					err = l.write(frame)
+				}
+				operation := "E2 write"
+				if err == nil {
+					operation = "E3 read after E2"
+					var e2 E3
+					e2, err = l.read(MagicE2, l.e2Seq)
+					if err == nil {
+						st = e2
+					}
+				}
+				if err != nil {
+					manual := e.Mode == ESPManual || e1.Mode == ESPManual
+					l.recordFailure(operation, now, !manual)
+					if !manual {
+						return
+					}
+				}
+			}
+		}
+	}
+	l.mu.Lock()
+	if e1.AckResult == AckRejected && e.Flags&E1ManualAxesValid != 0 && !intent.armHold &&
+		l.intent.hold && l.intent.epoch == intent.epoch {
+		l.faultHold = true
+	}
+	if syncing && l.synced && e1.AckResult != AckRejected && intent.mode > ESPPause && e1.Mode == ESPPause && e.ControlEpoch == uint32(intent.epoch) {
+		// A PAUSE sync latches the controller at this epoch. A fresh operator
+		// Resume must advance it before the link can drive the controller.
+		l.syncBarrierEpoch = intent.epoch
+	}
+	if !syncing && l.synced && e1.AckResult == AckRejected && e1.RejectReason == rejectControllerGate &&
+		(e1.Mode == ESPPause || e1.Mode == ESPFailsafe) && e.Mode > ESPPause && e.Flags&E1DisarmRequest == 0 &&
+		e.ControlEpoch == uint32(intent.epoch) {
+		// The controller latched PAUSE on its own (E1 silence failsafe) at the
+		// current epoch and gates every MANUAL/AUTO frame until a newer one.
+		// Only a fresh operator Resume can clear it, so pause the link too.
+		l.pauseBarrierEpoch = intent.epoch
+	}
+	l.espEstopped = st.Flags&E3EstopLatched != 0
+	l.status = l.decodeStatus(st)
+	l.statusAt = time.Now()
+	l.mu.Unlock()
 }
 
-func motorAck(st []byte, session uint32, seq uint16) (string, error) {
-	if len(st) != 24 || st[0] != 0xE3 || st[1] != 1 || st[23] != crc8b(st[:23]) ||
-		binary.LittleEndian.Uint32(st[2:]) != session || binary.LittleEndian.Uint16(st[6:]) != seq || st[8] != 0xE1 {
-		return "", errors.New("no matching E3 acknowledgement")
-	}
-	result, reason, flags := st[9], st[10], st[13]
-	if st[11] != 0 || st[12] > 1 || flags & ^byte(7) != 0 || st[22] != 0 ||
-		(result != 1 && result != 2 && result != 4) || (result == 4 && (reason == 0 || reason > 7)) ||
-		(result != 4 && reason != 0) || (result == 2 && flags&7 != 5) {
-		return "", errors.New("invalid E3 status")
-	}
-	status := fmt.Sprintf("esp_ack=%d reject=%d armed=%t failsafe=%t deadman=%t", result, reason, flags&1 != 0, flags&2 != 0, flags&4 != 0)
-	if result == 4 {
-		return status, fmt.Errorf("ESP32 rejected command: reason %d", reason)
-	}
-	return status, nil
-}
-
-func (l *MotorLink) setStatus(status string, confirmed bool) {
+func (l *MotorLink) syncBarrier() uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.lastStatus = status
-	if confirmed {
-		l.lastOK = time.Now()
-	}
+	return l.syncBarrierEpoch
 }
-func (l *MotorLink) send(hold bool, axes [4]float64) error {
-	l.seq++
-	p := motorPacket(l.session, l.seq, hold, axes)
+
+func (l *MotorLink) pauseBarrier() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.pauseBarrierEpoch
+}
+
+func (l *MotorLink) write(p [FrameSize]byte) error {
 	n, err := l.device.Write(p[:])
 	if err == nil && n != len(p) {
 		err = io.ErrShortWrite
 	}
-	if err != nil {
-		l.setStatus("write_failed", false)
-		return err
-	}
-	for attempt := 0; attempt < 4; attempt++ {
-		var st [24]byte
-		n, err = l.device.Read(st[:])
-		if err == nil && n == 24 {
-			status, ackErr := motorAck(st[:], l.session, l.seq)
-			if status != "" {
-				l.setStatus(status, true)
-				return ackErr
+	return err
+}
+
+func (l *MotorLink) read(magic uint8, seq uint16) (E3, error) {
+	const attempts = 4
+	for attempt := 0; attempt < attempts; attempt++ {
+		var wire [FrameSize]byte
+		n, err := l.device.Read(wire[:])
+		if err == nil && n == len(wire) {
+			st, err := DecodeE3(wire[:])
+			if err == nil && st.Session == l.session && st.AckMagic == magic && st.AckSeq == seq {
+				return st, nil
 			}
 		}
-		time.Sleep(2 * time.Millisecond)
+		if attempt+1 < attempts {
+			time.Sleep(2 * time.Millisecond)
+		}
 	}
-	l.setStatus("status_unavailable", false)
-	return errors.New("no valid matching E3 acknowledgement")
+	return E3{}, errors.New("no matching E3 acknowledgement")
 }
-func (l *MotorLink) Status() string {
+
+func (l *MotorLink) failedE1(operation string, now time.Time) {
+	l.e1Failures++
+	l.recordFailure(operation, now, !l.synced || l.e1Failures > maxTransientE1Failures)
+}
+
+func (l *MotorLink) recordFailure(operation string, now time.Time, disconnect bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	status := l.lastStatus
-	if time.Since(l.lastOK) > 500*time.Millisecond {
-		status = "stale: " + status
+	l.busErrors++
+	l.lastError = operation
+	if disconnect {
+		l.synced = false
+		l.nextProbe = now.Add(motorProbePeriod)
+		l.status = nil
+		l.faultHold = l.intent.hold
 	}
-	if l.faulted {
-		status += " input_reset_required=true"
+}
+
+func (l *MotorLink) ESPEstopped() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.espEstopped
+}
+
+func knownAge(ms uint16) *uint16 {
+	if ms == UnknownAge {
+		return nil
 	}
+	return &ms
+}
+
+func (l *MotorLink) decodeStatus(st E3) *protocol.ESPStatus {
+	modes := [...]string{"estop", "pause", "manual", "auto", "failsafe"}
+	owners := [...]string{"none", "local_pilot", "remote_manual", "vision"}
+	results := [...]string{"NONE", "RECEIVED", "APPLIED", "SHADOW_LOGGED", "REJECTED"}
+	reasons := [...]string{"NONE", "BAD_FRAME", "BAD_OP", "DEADMAN", "PILOT_OVERRIDE", "STALE", "SESSION", "CONTROLLER_GATE", "EPOCH", "SOURCE"}
+	s := &protocol.ESPStatus{
+		Connected: true, Mode: modes[st.Mode], Owner: owners[st.Owner],
+		Armed: st.Flags&E3Armed != 0, Failsafe: st.Flags&E3Failsafe != 0, EstopLatched: st.Flags&E3EstopLatched != 0,
+		ManualFresh: st.Flags&E3ManualFresh != 0, VisionFresh: st.Flags&E3VisionFresh != 0, FanActive: st.Flags&E3FanActive != 0,
+		PhysicalEnable: st.Flags&E3PhysicalEnable != 0, NeedsSwitchCycle: st.Flags&E3NeedsSwitchCycle != 0,
+		E1AgeMS: knownAge(st.E1AgeMS), E2AgeMS: knownAge(st.E2AgeMS), LastE1Seq: st.LastE1Seq, LastE2Seq: st.LastE2Seq,
+		AckMagic: "NONE", AckSeq: st.AckSeq, AckResult: results[st.AckResult], RejectReason: reasons[st.RejectReason],
+	}
+	switch st.AckMagic {
+	case MagicE1:
+		s.AckMagic = "E1"
+	case MagicE2:
+		s.AckMagic = "E2"
+	}
+	if st.BatteryDV != 0xFF {
+		v := float64(st.BatteryDV) / 10
+		s.BatteryV = &v
+	}
+	return s
+}
+
+func (l *MotorLink) snapshot(now time.Time) (*protocol.ESPStatus, string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	age := now.Sub(l.statusAt)
+	if l.status == nil || age >= motorStatusLease {
+		return nil, "disconnected"
+	}
+	s := *l.status
+	s.AgeMS = uint64(max(0, age.Milliseconds()))
+	s.BusErrors, s.LastError = l.busErrors, l.lastError
+	status := fmt.Sprintf("esp %s, %s, %s", s.Mode, s.Owner, s.AckResult)
+	if l.faultHold {
+		status += ", input_reset_required=true"
+	}
+	return &s, status
+}
+
+func (l *MotorLink) Status() string {
+	_, status := l.snapshot(time.Now())
 	return status
 }

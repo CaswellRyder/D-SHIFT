@@ -69,10 +69,9 @@ func run() (result error) {
 		portalDone = make(chan error, 1)
 		go func() { portalDone <- portal.Serve(listener) }()
 	}
-	go source.Run(ctx)
 	server := pibridge.NewServer(journal, source)
-	if *startPaused {
-		server = pibridge.NewPausedServer(journal, source)
+	if !*startPaused && *motorBus < 0 {
+		server = pibridge.NewUnpausedBenchServer(journal, source)
 	}
 	if *motorBus >= 0 {
 		if *motorAddr < 0x08 || *motorAddr > 0x77 {
@@ -84,6 +83,9 @@ func run() (result error) {
 		}
 		defer motor.Close()
 		server.Motor = motor
+		go source.RunFlight(ctx)
+	} else {
+		go source.Run(ctx)
 	}
 	udpDone := make(chan error, 1)
 	go func() { udpDone <- server.Serve(ctx, conn, key) }()

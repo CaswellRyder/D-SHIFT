@@ -70,6 +70,23 @@ func Handler(c *Client, host string) http.Handler {
 				ctx = context.WithValue(ctx, manualGenerationKey{}, generation)
 			}
 			receipt, err = c.Manual(ctx, p)
+		case "/api/mode":
+			var p struct {
+				Mode string `json:"mode"`
+			}
+			if protocol.DecodeJSON(raw, &p) != nil || (p.Mode != "manual" && p.Mode != "auto") {
+				http.Error(w, "invalid mode", http.StatusBadRequest)
+				return
+			}
+			if p.Mode == "auto" {
+				generated, err := WithControlGeneration(ctx, r.Header.Get("X-DTR-Control-Generation"))
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				ctx = generated
+			}
+			receipt, err = c.Mode(ctx, p.Mode)
 		case "/api/mission":
 			var p protocol.MissionPayload
 			if protocol.DecodeJSON(raw, &p) != nil {
@@ -77,15 +94,18 @@ func Handler(c *Client, host string) http.Handler {
 				return
 			}
 			receipt, err = c.Mission(ctx, p)
-		case "/api/stop", "/api/pause", "/api/resume", "/api/estop", "/api/estop/reset":
+		case "/api/stop", "/api/pause", "/api/resume", "/api/estop", "/api/estop/reset", "/api/disarm":
 			var p struct{}
 			if protocol.DecodeJSON(raw, &p) != nil {
 				http.Error(w, "invalid safety request", 400)
 				return
 			}
 			action := "pause"
-			if r.URL.Path == "/api/estop" {
+			switch r.URL.Path {
+			case "/api/estop":
 				action = "estop"
+			case "/api/disarm":
+				action = "disarm"
 			}
 			if r.URL.Path == "/api/estop/reset" || r.URL.Path == "/api/resume" {
 				action = "reset"
@@ -117,11 +137,12 @@ func Handler(c *Client, host string) http.Handler {
 			http.Error(w, err.Error(), 409)
 			return
 		}
+		state := c.State()
 		json.NewEncoder(w).Encode(struct {
-			Receipt          protocol.Receipt `json:"receipt"`
-			ControllerActual any              `json:"controller_actual"`
-			ESPStatus        any              `json:"esp_status"`
-		}{Receipt: receipt})
+			Receipt          protocol.Receipt    `json:"receipt"`
+			ControllerActual *string             `json:"controller_actual"`
+			ESPStatus        *protocol.ESPStatus `json:"esp_status"`
+		}{Receipt: receipt, ControllerActual: state.ControllerActual, ESPStatus: state.ESPStatus})
 	})
 }
 func ListenAddress(address string) bool {
