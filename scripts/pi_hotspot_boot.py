@@ -22,7 +22,7 @@ class BootError(Exception):
 
 
 def bring_up(connection_uuid, *, runner=subprocess.run, compat=run_compat,
-             clock=time.monotonic, sleep=time.sleep):
+             clock=time.monotonic, sleep=time.sleep, skip_compat=False):
     """Activate one configured profile, then inspect or update its selected AP.
 
     The complete operation has an 80-second deadline. Compatibility mutation has
@@ -69,7 +69,7 @@ def bring_up(connection_uuid, *, runner=subprocess.run, compat=run_compat,
             sleep(0.5)
 
     changed = False
-    if inspection['configuration']['key_mgmt'] != 'WPA-PSK':
+    if not skip_compat and inspection['configuration']['key_mgmt'] != 'WPA-PSK':
         mutation_deadline = deadline - 20
         if clock() >= mutation_deadline:
             raise BootError('Startup deadline reached before AP update; AP state unverified.')
@@ -106,9 +106,11 @@ class SafeParser(argparse.ArgumentParser):
 def main(argv=None):
     parser = SafeParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--uuid', required=True, dest='connection_uuid')
+    parser.add_argument('--skip-compat', action='store_true',
+                        help='validate AP state without running wpa_cli disable/enable/select rebuild')
     args = parser.parse_args(argv)
     try:
-        result = bring_up(args.connection_uuid)
+        result = bring_up(args.connection_uuid, skip_compat=args.skip_compat)
     except BootError as error:
         parser.exit(1, str(error) + '\n')
     print(json.dumps(result, sort_keys=True))
