@@ -13,7 +13,7 @@ runs/
 build/
 dist/
 *.before-viewer
-output/
+/output
 
 # Generated transfer bundles, runtime state, compiled files and local reports.
 *.zip

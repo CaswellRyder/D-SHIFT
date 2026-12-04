@@ -1,0 +1,30 @@
+# On a 64-bit Pi Zero 2 W, use output/sd-rebuild-20261129/install_zero2w_runtime.sh
+# to install this unit as ~/.config/systemd/user/dtr-camera-lab.service together
+# with the matching upgraded scripts/pi_flight_lab.py and src/dtr/ runtime files.
+[Unit]
+Description=DTR stationary camera recorder on Raspberry Pi Zero 2 W (arm64)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pacman/flight-lab-practice-20261109
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=/home/pacman/flight-lab-practice-20261109/src:/home/pacman/flight-lab-practice-20261109
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=DTR_CV_THREADS=1
+# Tune only after running scripts/pi_zero2_resource_probe.py tflite-sweep on this board.
+Environment=DTR_TFLITE_THREADS=1
+Environment=DTR_TFLITE_LIBRARY=/home/pacman/flight-lab-practice-20261109/runtime/libtensorflowlite_c.so
+MemoryAccounting=yes
+CPUAccounting=yes
+# Characterize peak memory on the board before setting a hard MemoryMax kill cap.
+# Single-core Zero W used niceness 19. Compare 10 and 19 on Zero 2 W with service-watch.
+ExecStart=/usr/bin/python3 -u /home/pacman/flight-lab-practice-20261109/scripts/pi_flight_lab.py --capture-mode raw --balloon-model /home/pacman/flight-lab-practice-20261109/models/balloon.tflite --goal-model /home/pacman/flight-lab-practice-20261109/models/goal.tflite --output /home/pacman/flight-lab-practice-20261109/sessions --port 8771 --balloon-limit 4 --search-niceness 10 --lens-calibration /home/pacman/flight-lab-practice-20261109/configs/lens-calibration.json
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+UMask=0077
+
+[Install]
+WantedBy=default.target

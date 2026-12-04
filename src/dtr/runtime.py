@@ -5,7 +5,9 @@ No implicit camera capture, network calls, or flight commands.
 
 import hashlib
 import json
+import os
 import platform
+import struct
 import time
 from pathlib import Path
 
@@ -27,8 +29,56 @@ def softmax(logits):
     return exp / exp.sum(axis=-1, keepdims=True)
 
 
+MAX_TFLITE_THREADS = 8
+
+
+def _check_threads(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"TFLite threads must be an integer from 1 to {MAX_TFLITE_THREADS}")
+    if not 1 <= value <= MAX_TFLITE_THREADS:
+        raise ValueError(f"TFLite threads must be from 1 to {MAX_TFLITE_THREADS}, got {value}")
+    return int(value)
+
+
+def resolve_tflite_threads(num_threads=None):
+    """Explicit value, else DTR_TFLITE_THREADS, else 1. Always 1..8."""
+    if num_threads is not None:
+        return _check_threads(num_threads)
+    raw = os.environ.get("DTR_TFLITE_THREADS")
+    if raw is None or not raw.strip():
+        return 1
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"DTR_TFLITE_THREADS must be an integer, got {raw!r}") from None
+    return _check_threads(value)
+
+
+def _load_interpreter():
+    """Return (Interpreter class, backend name).
+
+    An explicit DTR_TFLITE_LIBRARY always wins: the native adapter is loaded first so a
+    system tflite_runtime or tensorflow wheel cannot silently shadow the requested library.
+    """
+    if os.environ.get("DTR_TFLITE_LIBRARY"):
+        from .native_tflite import Interpreter
+        return Interpreter, "native_tflite"
+    try:
+        from tflite_runtime.interpreter import Interpreter
+        return Interpreter, "tflite_runtime"
+    except ImportError:
+        pass
+    try:
+        import tensorflow as tf
+        return tf.lite.Interpreter, "tensorflow"
+    except ImportError:
+        from .native_tflite import Interpreter
+        return Interpreter, "native_tflite"
+
+
 class Predictor:
-    def __init__(self, model_path, allow_unvalidated=False):
+    def __init__(self, model_path, allow_unvalidated=False, num_threads=None):
+        threads = resolve_tflite_threads(num_threads)
         path = Path(model_path)
         self.metadata = json.loads(path.with_suffix(".json").read_text())
         if hashlib.sha256(path.read_bytes()).hexdigest() != self.metadata["sha256"]:
@@ -39,15 +89,10 @@ class Predictor:
             raise ValueError(
                 "Unvalidated research model: explicitly enable allow_unvalidated for testing"
             )
-        try:
-            from tflite_runtime.interpreter import Interpreter
-        except ImportError:
-            try:
-                import tensorflow as tf
-                Interpreter = tf.lite.Interpreter
-            except ImportError:
-                from .native_tflite import Interpreter
-        self.interpreter = Interpreter(model_path=str(path), num_threads=1)
+        Interpreter, self.backend = _load_interpreter()
+        self.num_threads = threads
+        self.interpreter = Interpreter(model_path=str(path), num_threads=threads)
+        self.library_path = getattr(self.interpreter, "library_path", None)
         self.interpreter.allocate_tensors()
         self.input = self.interpreter.get_input_details()[0]
         self.output = self.interpreter.get_output_details()[0]
@@ -104,23 +149,33 @@ class Predictor:
         return result
 
 
-def benchmark(model, image, count=100, allow_unvalidated=False):
+def process_abi():
+    """(machine, pointer bytes) of this process. An aarch64 kernel may run a 32-bit userland."""
+    return platform.machine(), struct.calcsize("P")
+
+
+def benchmark(model, image, count=100, allow_unvalidated=False, num_threads=None):
     if count < 1:
         raise ValueError("Benchmark count must be positive")
-    predictor = Predictor(model, allow_unvalidated=allow_unvalidated)
+    predictor = Predictor(model, allow_unvalidated=allow_unvalidated, num_threads=num_threads)
     with Image.open(image) as opened:
         rgb = np.array(opened.convert("RGB"))
     for _ in range(5):
         predictor.predict(rgb)
     times = [predictor.predict(rgb)["latency_ms"] for _ in range(count)]
+    machine, pointer_bytes = process_abi()
     return {
         "host": platform.node(),
-        "machine": platform.machine(),
+        "machine": machine,
         "samples": count,
         "p50_ms": float(np.percentile(times, 50)),
         "p95_ms": float(np.percentile(times, 95)),
         "max_ms": max(times),
         "scope": "crop resize + quantize + invoke + softmax; not camera loop",
-        "armv6_runtime_exercised": platform.machine() == "armv6l",
+        "armv6_runtime_exercised": machine == "armv6l" and pointer_bytes == 4,
         "pi_zero_verified": False,
+        "arm64_runtime_exercised": machine == "aarch64" and pointer_bytes == 8,
+        "backend": predictor.backend,
+        "library_path": predictor.library_path,
+        "num_threads": predictor.num_threads,
     }

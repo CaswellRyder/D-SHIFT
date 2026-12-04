@@ -16,6 +16,8 @@ def build(source, output, compiler="cc"):
     command = [compiler, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared"]
     if platform.machine() == "armv6l":
         command.extend(["-mcpu=arm1176jzf-s", "-mfpu=vfp", "-mfloat-abi=hard"])
+    elif platform.machine() == "aarch64":
+        command.append("-mcpu=cortex-a53")
     command.extend([str(source), "-o", str(output)])
     subprocess.run(command, check=True, timeout=60)
     receipt = dict(

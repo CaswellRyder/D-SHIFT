@@ -47,16 +47,33 @@ def _serve(conn, shm_name, shape, factory, niceness):
         shm.close()
 
 
+def default_start_method():
+    """`forkserver` on Linux, `spawn` elsewhere; never a plain fork.
+
+    poll() may restart the child from inside the running capture loop, after OpenCV,
+    libcamera and HTTP threads exist. Forking that multithreaded process can copy a
+    held lock into the child and deadlock it. The forkserver helper is a fresh,
+    single-threaded process, so children forked from it are safe; macOS cannot fork
+    safely once TensorFlow has started, so it spawns.
+    """
+    return "forkserver" if sys.platform.startswith("linux") else "spawn"
+
+
 class SearchWorker:
     """`factory()` runs in the child and returns `search(rgb, phase) -> [detection, ...]`.
 
-    Linux forks (fast, the Pi). Elsewhere the child is spawned, so `factory` must be
-    picklable; macOS cannot fork safely once TensorFlow has started.
+    The child never inherits the parent's memory, so `factory` must be picklable
+    (ModelSearch is).
     """
 
-    def __init__(self, factory, shape=FRAME_SHAPE, niceness=19, restart_delay=1.0, max_failed_starts=3):
+    def __init__(self, factory, shape=FRAME_SHAPE, niceness=19, restart_delay=1.0, max_failed_starts=3,
+                 start_method=None):
         self.factory, self.shape, self.niceness = factory, tuple(shape), niceness
-        self.context = mp.get_context("fork" if sys.platform.startswith("linux") else "spawn")
+        self.start_method = start_method or default_start_method()
+        self.context = mp.get_context(self.start_method)
+        if self.start_method == "forkserver":
+            # Imported once in the helper, so each (re)started child skips the NumPy import.
+            self.context.set_forkserver_preload(["dtr.search_worker"])
         self.shm = shared_memory.SharedMemory(create=True, size=int(np.prod(self.shape)))
         self.frame = np.ndarray(self.shape, np.uint8, buffer=self.shm.buf)
         self.state, self.process, self.conn = "stopped", None, None
@@ -65,12 +82,18 @@ class SearchWorker:
         self.failed_starts, self.died_at = 0, None
 
     def start(self):
-        self.conn, child = self.context.Pipe()
-        self.process = self.context.Process(
+        parent, child = self.context.Pipe()
+        proc = self.context.Process(
             target=_serve, args=(child, self.shm.name, self.shape, self.factory, self.niceness),
             daemon=True)
-        self.process.start()
+        try:
+            proc.start()
+        except BaseException:
+            child.close()
+            parent.close()
+            raise
         child.close()
+        self.conn, self.process = parent, proc
         self.state = "starting"
 
     def wait_ready(self, timeout=60.0):
@@ -143,15 +166,19 @@ class SearchWorker:
 
     def close(self):
         if self.process is not None:
-            try:
-                self.conn.send(None)
-            except (BrokenPipeError, OSError):
-                pass
-            self.process.join(2)
-            if self.process.is_alive():
-                self.process.terminate()
+            if self.process.pid is not None:
+                try:
+                    if self.conn is not None:
+                        self.conn.send(None)
+                except (BrokenPipeError, OSError):
+                    pass
                 self.process.join(2)
-            self.conn.close()
+                if self.process.is_alive():
+                    self.process.terminate()
+                    self.process.join(2)
+            if self.conn is not None:
+                self.conn.close()
+                self.conn = None
             self.process = None
         self.state = "stopped"
         if self.shm is not None:
@@ -170,17 +197,22 @@ class SearchWorker:
 class ModelSearch:
     """Picklable factory for the real models; loads them inside the child process."""
 
-    def __init__(self, balloon_model, goal_model, balloon_limit=DEFAULT_BALLOON_LIMIT):
+    def __init__(self, balloon_model, goal_model, balloon_limit=DEFAULT_BALLOON_LIMIT,
+                 num_threads=None, cv_threads=None):
         self.balloon_model, self.goal_model = str(balloon_model), str(goal_model)
         self.balloon_limit = balloon_limit
+        self.num_threads, self.cv_threads = num_threads, cv_threads
 
     def __call__(self):
         from .goal_square import find_goals
         from .runtime import Predictor
         from .vision import GREEN_PURPLE_PROFILE, observe
 
-        balloons = Predictor(self.balloon_model, allow_unvalidated=True)
-        goals = Predictor(self.goal_model, allow_unvalidated=True)
+        if self.cv_threads is not None:
+            import cv2
+            cv2.setNumThreads(self.cv_threads)
+        balloons = Predictor(self.balloon_model, allow_unvalidated=True, num_threads=self.num_threads)
+        goals = Predictor(self.goal_model, allow_unvalidated=True, num_threads=self.num_threads)
         balloon_limit = self.balloon_limit
 
         def search(rgb, phase):

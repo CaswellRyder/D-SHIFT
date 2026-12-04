@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -29,6 +30,7 @@ from dtr.lab_rehearsal import Rehearsal, validate_event
 from dtr.target_geometry import load_target_sizes
 from dtr.target_vector import VectorCreator
 from dtr.flight_telemetry import add_mapping_arguments, mapping_from_args, mapping_identity_paths
+from dtr.runtime import resolve_tflite_threads
 from dtr.search_worker import DEFAULT_BALLOON_LIMIT, ModelSearch, SearchWorker
 
 try:
@@ -476,7 +478,25 @@ class LabHTTPServer(ThreadingHTTPServer):
         self.lab.check_health()
 
 
-def main():
+MAX_THREADS = 8
+
+
+def resolve_cv_threads(value=None):
+    """Explicit --cv-threads, else optional DTR_CV_THREADS, else None (OpenCV default)."""
+    if value is None:
+        raw = os.environ.get('DTR_CV_THREADS')
+        if raw is None or not raw.strip():
+            return None
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            raise ValueError(f'DTR_CV_THREADS must be an integer, got {raw!r}') from None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_THREADS:
+        raise ValueError(f'OpenCV threads must be from 1 to {MAX_THREADS}, got {value!r}')
+    return value
+
+
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--capture-mode', choices=('raw', 'legacy'), default='raw')
     parser.add_argument('--balloon-model', required=True)
@@ -487,12 +507,44 @@ def main():
     parser.add_argument('--wall-clock-offset-s', type=float, default=0.,
                         help='Mac-derived offset for labels only; frame timing stays monotonic')
     parser.add_argument('--replay', help='Synthetic/stored frame glob for interface testing only')
+    parser.add_argument('--search-niceness', type=int, default=19,
+                        help='nice value for the search child, 0..19 (default 19)')
+    parser.add_argument('--tflite-threads', type=int, default=None,
+                        help='TFLite interpreter threads, 1..8 (default: DTR_TFLITE_THREADS or 1)')
+    parser.add_argument('--cv-threads', type=int, default=None,
+                        help='OpenCV threads, 1..8 (default: DTR_CV_THREADS or OpenCV default)')
     add_mapping_arguments(parser)
-    args = parser.parse_args()
+    return parser
+
+
+def parse_args(argv=None):
+    """Parse and validate; thread settings resolve from the environment when not given."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if not 1 <= args.balloon_limit <= 64:
         parser.error('Balloon limit must be between 1 and 64')
     if not 1024 <= args.port <= 65535:
         parser.error('Choose a port from 1024 to 65535')
+    if not 0 <= args.search_niceness <= 19:
+        parser.error('Search niceness must be between 0 and 19')
+    try:
+        args.tflite_threads = resolve_tflite_threads(args.tflite_threads)
+        args.cv_threads = resolve_cv_threads(args.cv_threads)
+    except ValueError as error:
+        parser.error(str(error))
+    return args
+
+
+def runtime_identities(args):
+    """Process and thread settings recorded with every take."""
+    return dict(search_niceness=args.search_niceness, tflite_threads=args.tflite_threads,
+                cv_threads=args.cv_threads, machine=platform.machine(), cpu_count=os.cpu_count())
+
+
+def main():
+    args = parse_args()
+    if args.cv_threads is not None:
+        cv2.setNumThreads(args.cv_threads)
     root = Path(__file__).resolve().parents[1]
     files = [Path(args.balloon_model), Path(args.goal_model),
              Path(args.balloon_model).with_suffix('.json'), Path(args.goal_model).with_suffix('.json'),
@@ -506,10 +558,13 @@ def main():
     identities = dict(source='replay' if args.replay else 'camera', bundle=str(root), fps=20,
                       wall_clock_offset_s=args.wall_clock_offset_s,
                       sensor=[1296, 972], output=[320, 240], rotation_deg=180,
-                      search_niceness=19, balloon_limit=args.balloon_limit,
+                      balloon_limit=args.balloon_limit,
                       mapping=telemetry.mapping(),
-                      hashes={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
-    worker = SearchWorker(ModelSearch(args.balloon_model, args.goal_model, args.balloon_limit), niceness=19)
+                      hashes={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+                      **runtime_identities(args))
+    worker = SearchWorker(ModelSearch(args.balloon_model, args.goal_model, args.balloon_limit,
+                                      num_threads=args.tflite_threads, cv_threads=args.cv_threads),
+                          niceness=args.search_niceness)
     lab, thread, server, source = None, None, None, None
     try:
         worker.start()

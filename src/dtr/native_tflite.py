@@ -8,6 +8,8 @@ import ctypes as ct
 from ctypes.util import find_library
 import os
 from pathlib import Path
+import platform
+import struct
 
 import numpy as np
 
@@ -16,12 +18,116 @@ class Quantization(ct.Structure):
     _fields_ = [("scale", ct.c_float), ("zero_point", ct.c_int32)]
 
 
+MAX_THREADS = 8
+FALLBACK_LIBRARIES = {
+    "aarch64": "/usr/lib/aarch64-linux-gnu/libtensorflow-lite.so.2.20.0",
+    "armhf": "/usr/lib/arm-linux-gnueabihf/libtensorflow-lite.so.2.20.0",
+}
+
+
+def validate_threads(num_threads):
+    """Thread count must be a real int (not bool) in 1..MAX_THREADS."""
+    if isinstance(num_threads, bool) or not isinstance(num_threads, int):
+        raise ValueError(f"num_threads must be an integer from 1 to {MAX_THREADS}")
+    if not 1 <= num_threads <= MAX_THREADS:
+        raise ValueError(f"num_threads must be from 1 to {MAX_THREADS}, got {num_threads}")
+    return int(num_threads)
+
+
+def process_pointer_bytes():
+    """Pointer size of this Python process: 8 on a 64-bit userland, 4 on 32-bit."""
+    return struct.calcsize("P")
+
+
+def is_arm64_process(machine=None, pointer_bytes=None):
+    """True only for a 64-bit process on aarch64. An aarch64 kernel can run a 32-bit
+    armhf userland, which must load the armhf library."""
+    machine = platform.machine() if machine is None else machine
+    pointer_bytes = process_pointer_bytes() if pointer_bytes is None else pointer_bytes
+    return machine == "aarch64" and pointer_bytes == 8
+
+
+def default_library(machine=None, pointer_bytes=None):
+    """System library path for this process ABI when no explicit or ldconfig match exists."""
+    return FALLBACK_LIBRARIES["aarch64" if is_arm64_process(machine, pointer_bytes) else "armhf"]
+
+
+def resolve_library():
+    return (os.environ.get("DTR_TFLITE_LIBRARY") or find_library("tensorflow-lite")
+            or default_library())
+
+
+class _DlInfo(ct.Structure):
+    _fields_ = [("dli_fname", ct.c_char_p), ("dli_fbase", ct.c_void_p),
+                ("dli_sname", ct.c_char_p), ("dli_saddr", ct.c_void_p)]
+
+
+def _symbol_address(lib, symbol):
+    try:
+        return ct.cast(getattr(lib, symbol), ct.c_void_p).value
+    except Exception:  # A non-ctypes stand-in or a missing symbol: no address to look up.
+        return None
+
+
+def _dladdr_path(address):
+    """File that the dynamic loader mapped `address` from, via POSIX dladdr()."""
+    try:
+        dladdr = ct.pythonapi.dladdr
+    except (AttributeError, OSError):
+        return None
+    dladdr.restype, dladdr.argtypes = ct.c_int, [ct.c_void_p, ct.POINTER(_DlInfo)]
+    info = _DlInfo()
+    if not dladdr(address, ct.byref(info)) or not info.dli_fname:
+        return None
+    return os.fsdecode(info.dli_fname)
+
+
+def _maps_path(address, maps_text=None):
+    """File backing `address` in /proc/self/maps (Linux), or None."""
+    if maps_text is None:
+        try:
+            maps_text = Path("/proc/self/maps").read_text()
+        except OSError:
+            return None
+    for line in maps_text.splitlines():
+        fields = line.split(None, 5)
+        if len(fields) < 6 or not fields[5].startswith("/"):
+            continue
+        start, _, end = fields[0].partition("-")
+        try:
+            if int(start, 16) <= address < int(end, 16):
+                return fields[5].strip()
+        except ValueError:
+            continue
+    return None
+
+
+def loaded_library_path(lib, candidate, symbol="TfLiteVersion"):
+    """The real file behind a loaded library, for provenance.
+
+    An existing path resolves through symlinks. A bare soname (what ldconfig's
+    find_library returns) is located through the address of `symbol`: dladdr first,
+    then /proc/self/maps. Otherwise the candidate is returned unchanged.
+    """
+    candidate = str(candidate)
+    if os.path.exists(candidate):
+        return os.path.realpath(candidate)
+    if os.path.basename(candidate) == candidate:
+        address = _symbol_address(lib, symbol)
+        if address:
+            found = _dladdr_path(address) or _maps_path(address)
+            if found:
+                return os.path.realpath(found) if os.path.exists(found) else found
+    return candidate
+
+
 class Interpreter:
     def __init__(self, model_path, num_threads=1):
-        candidate = os.environ.get("DTR_TFLITE_LIBRARY") or find_library("tensorflow-lite")
-        if not candidate:
-            candidate = "/usr/lib/arm-linux-gnueabihf/libtensorflow-lite.so.2.20.0"
+        num_threads = validate_threads(num_threads)
+        candidate = resolve_library()
+        self.num_threads = num_threads
         self.lib = ct.CDLL(candidate)
+        self.library_path = loaded_library_path(self.lib, candidate)
         self._model = self._options = self._interpreter = None
         definitions = {
             "TfLiteVersion": (ct.c_char_p, []),
