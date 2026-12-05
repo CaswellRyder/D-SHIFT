@@ -66,6 +66,13 @@ def parse_smaps_rollup(raw):
     return parse_kib(raw, ("Pss", "Rss"))
 
 
+def parse_proc_swap(smaps_raw, status_raw):
+    values = parse_kib(smaps_raw, ("Swap", "SwapPss"))
+    if values["Swap"] is None:
+        values["Swap"] = parse_kib(status_raw, ("VmSwap",))["VmSwap"]
+    return values
+
+
 def parse_vmstat(raw):
     values = dict.fromkeys(("pswpin", "pswpout"))
     for name, value in re.findall(r"^(\w+)\s+(\d+)$", raw or "", re.M):
@@ -125,11 +132,15 @@ def throttle_summary(states, require, warnings, failures):
             failures.append("Throttle telemetry disappeared during sampling")
         elif require:
             failures.append("Required throttle telemetry unavailable")
+    any_active = any(state["active"] for state in states if state is not None)
+    if any_active:
+        failures.append("Active throttle bits")
     new = rising_bits(states)
     if new:
         failures.append("New throttle bits")
     return dict(throttle_telemetry_available=available,
                 throttle_status="available" if available else "unavailable",
+                any_active_throttle=any_active,
                 new_throttle=decode_throttle(new) if available or new else None)
 
 
@@ -230,13 +241,17 @@ def process_tree(main_pid, proc=Path("/proc"), group=None):
     rows = []
     for pid in sorted(pids):
         root = proc / str(pid)
+        smaps_raw = read(root / "smaps_rollup")
         rows.append(dict(pid=pid, name=read(root / "comm"),
-                         **parse_smaps_rollup(read(root / "smaps_rollup"))))
+                         **parse_smaps_rollup(smaps_raw),
+                         **parse_proc_swap(smaps_raw, read(root / "status"))))
     complete = bool(rows) and not warnings and all(
         row["Pss"] is not None and row["Rss"] is not None for row in rows)
+    swap_complete = complete and all(row["Swap"] is not None for row in rows)
     return dict(processes_kib=rows, complete=complete, warnings=warnings,
                 pss_kib=sum(row["Pss"] for row in rows) if complete else None,
-                rss_kib=sum(row["Rss"] for row in rows) if complete else None)
+                rss_kib=sum(row["Rss"] for row in rows) if complete else None,
+                swap_kib=sum(row["Swap"] for row in rows) if swap_complete else None)
 
 
 def parse_os_release(raw):
@@ -474,6 +489,19 @@ def observe_requests(origin, preview):
             if value is not None and (type(value) not in (float, int) or not math.isfinite(value)):
                 raise ValueError(f"invalid {key}")
             row[key] = value
+        if "search_count" in metrics:
+            search_count = metrics.get("search_count")
+            if type(search_count) is not int or search_count < 0:
+                raise ValueError("invalid search_count")
+            row["search_count"] = search_count
+        row["ready"] = data.get("ready")
+        row["app_error"] = data.get("error")
+        if "ready" in data and data.get("ready") is not True:
+            row["errors"].append(f"/api/telemetry: ready={data.get('ready')!r}")
+        if data.get("error") is not None:
+            row["errors"].append(f"/api/telemetry: error={data.get('error')!r}")
+        if row.get("frame_age_ms") is None:
+            row["errors"].append("/api/telemetry: missing frame_age_ms")
     except (OSError, http.client.HTTPException, ValueError) as exc:
         row["errors"].append(f"/api/telemetry: {exc}")
     return row
@@ -531,6 +559,8 @@ def summarize_watch(rows, camera_unit, require_throttle):
                    lowest_MemAvailable_kib=min(values(rows, "mem_kib", "MemAvailable"), default=None),
                    lowest_CmaFree_kib=min(values(rows, "mem_kib", "CmaFree"), default=None),
                    peak_camera_pss_kib=max(values(rows, "camera_tree", "pss_kib"), default=None),
+                   peak_camera_swap_kib=max(values(rows, "camera_tree", "swap_kib"), default=None),
+                   search_count_delta=counter_delta(values(rows, "search_count")),
                    pswpin_delta=delta("vmstat", "pswpin"), pswpout_delta=delta("vmstat", "pswpout"),
                    peak_temperature_c=max(values(rows, "temperature_c"), default=None),
                    **throttle)

@@ -70,7 +70,7 @@ class Lab:
         self.event_log_name = f'operator-events-{self.rehearsal.server_session}.jsonl'
         fd = os.open(self.root / self.event_log_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
-        self.sequence, self.last_frame_at, self.preview_at, self.watched_at = 0, 0., 0., 0.
+        self.sequence, self.search_count, self.last_frame_at, self.preview_at, self.watched_at = 0, 0, 0., 0., 0.
         self.times, self.refresh = deque(maxlen=100), deque(maxlen=20)
         self.sessions = []
         for path in sorted(self.root.glob('*/summary.json'), reverse=True):
@@ -201,6 +201,7 @@ class Lab:
                         frame_age_ms=(now - self.last_frame_at) * 1000 if self.last_frame_at else None,
                         metrics=dict(fps=fps, max_gap_ms=float(gaps.max() * 1000) if len(gaps) else None,
                                      search_refresh_ms=float(refresh.mean() * 1000) if len(refresh) else None,
+                                     search_count=self.search_count,
                                      worker_errors=self.pipeline.worker.errors,
                                      worker_restarts=self.pipeline.worker.restarts),
                         capture=self.capture.status(now), sessions=[{k: s.get(k) for k in
@@ -257,6 +258,7 @@ class Lab:
                     self.times.append(row['loop_completed'])
                     if row['search_result'] is not None:
                         self.refresh.append(now)
+                        self.search_count += 1
                     self.ready = self.pipeline.worker.state in ('idle', 'busy') and self.pending_config is None
                     busy_before = self.capture.state in BUSY
                     copied = time.perf_counter()
