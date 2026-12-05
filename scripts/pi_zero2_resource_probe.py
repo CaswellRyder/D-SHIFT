@@ -245,9 +245,10 @@ def process_tree(main_pid, proc=Path("/proc"), group=None):
         rows.append(dict(pid=pid, name=read(root / "comm"),
                          **parse_smaps_rollup(smaps_raw),
                          **parse_proc_swap(smaps_raw, read(root / "status"))))
-    complete = bool(rows) and not warnings and all(
+    tree_complete = bool(rows) and not warnings
+    complete = tree_complete and all(
         row["Pss"] is not None and row["Rss"] is not None for row in rows)
-    swap_complete = complete and all(row["Swap"] is not None for row in rows)
+    swap_complete = tree_complete and all(row["Swap"] is not None for row in rows)
     return dict(processes_kib=rows, complete=complete, warnings=warnings,
                 pss_kib=sum(row["Pss"] for row in rows) if complete else None,
                 rss_kib=sum(row["Rss"] for row in rows) if complete else None,
@@ -482,6 +483,8 @@ def observe_requests(origin, preview):
         if not isinstance(metrics, dict):
             raise ValueError("missing metrics")
         for key in (*METRICS, "frame_age_ms"):
+            if key in METRICS and key not in metrics:
+                row["errors"].append(f"/api/telemetry: missing {key}")
             value = data.get(key) if key == "frame_age_ms" else metrics.get(key)
             if key in ("worker_errors", "worker_restarts"):
                 if type(value) is not int or value < 0:
@@ -489,19 +492,28 @@ def observe_requests(origin, preview):
             if value is not None and (type(value) not in (float, int) or not math.isfinite(value)):
                 raise ValueError(f"invalid {key}")
             row[key] = value
-        if "search_count" in metrics:
-            search_count = metrics.get("search_count")
-            if type(search_count) is not int or search_count < 0:
-                raise ValueError("invalid search_count")
+        search_count = metrics.get("search_count")
+        if "search_count" not in metrics:
+            row["errors"].append("/api/telemetry: missing search_count")
+        elif type(search_count) is not int or search_count < 0:
+            row["errors"].append("/api/telemetry: invalid search_count")
+        else:
             row["search_count"] = search_count
         row["ready"] = data.get("ready")
         row["app_error"] = data.get("error")
-        if "ready" in data and data.get("ready") is not True:
-            row["errors"].append(f"/api/telemetry: ready={data.get('ready')!r}")
-        if data.get("error") is not None:
-            row["errors"].append(f"/api/telemetry: error={data.get('error')!r}")
-        if row.get("frame_age_ms") is None:
+        if "ready" not in data:
+            row["errors"].append("/api/telemetry: missing ready")
+        elif row["ready"] is not True:
+            row["errors"].append(f"/api/telemetry: ready={row['ready']!r}")
+        if "error" not in data:
+            row["errors"].append("/api/telemetry: missing error")
+        elif row["app_error"] is not None:
+            row["errors"].append(f"/api/telemetry: error={row['app_error']!r}")
+        if row["frame_age_ms"] is None:
             row["errors"].append("/api/telemetry: missing frame_age_ms")
+        elif row["frame_age_ms"] < 0:
+            row["errors"].append("/api/telemetry: invalid frame_age_ms")
+            row["frame_age_ms"] = None
     except (OSError, http.client.HTTPException, ValueError) as exc:
         row["errors"].append(f"/api/telemetry: {exc}")
     return row

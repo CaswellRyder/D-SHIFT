@@ -164,9 +164,11 @@ def snapshot_sources(repo, folder):
     if any(name not in copied for name in required):
         raise ValueError('Current source is missing a required station component')
     protocol = (source / 'network/protocol/types.go').read_text()
-    if not re.search(r'\bVersion\s*=\s*4\b', protocol):
-        raise ValueError('This builder expects Go wire protocol v4')
-    return copied
+    protocol = re.sub(r'/\*.*?\*/|//[^\n]*', '', protocol, flags=re.DOTALL)
+    versions = re.findall(r'^\s*(?:const\s+)?Version\s*=\s*([45])\s*$', protocol, re.MULTILINE)
+    if len(versions) != 1:
+        raise ValueError('Unsupported Go wire protocol in source snapshot')
+    return copied, int(versions[0])
 
 
 def build_binary(repo, destination, platform_name, architecture, command, go):
@@ -215,7 +217,7 @@ def archive_folder(folder, archive):
 
 README = '''DTR MacBook test-flight preparation kit
 
-This is the current recording-only operator station, Go wire protocol v4.
+This operator station uses Go wire protocol v@WIRE_VERSION@.
 It includes Apple silicon and Intel Mac programs, Python 3.11 runtimes, pinned
 offline review dependencies, current working-tree source and supplied Pi recovery
 assets. No Go, Homebrew, desktop Mac, internet connection or copied .venv is needed
@@ -253,7 +255,7 @@ vision.local host key, strict checking, no agent/default identities or global co
 
 The Pi hotspot, one camera/vision process and Pi bridge are prerequisites. This
 kit does not start a camera, replace models, change calibration, or enable motors.
-Current receipts are bench_only=true/applied=false. Launch, ESP32 application,
+The Pi can forward manual input when its ESP32 bridge is enabled. Launch, ESP32 application,
 physical position hold, motor cutoff and flight qualification remain separate.
 Read HANDOFF-STATUS.txt for the Pi-side acceptance boundary supplied by the sender.
 
@@ -292,7 +294,7 @@ def package(repo, output, *, python_archives, wheelhouses, key_file, ssh_identit
     try:
         folder.mkdir(mode=0o700)
         private_folder.mkdir(mode=0o700)
-        snapshot = snapshot_sources(repo, folder)
+        snapshot, wire_version = snapshot_sources(repo, folder)
         for arch in ARCHITECTURES:
             for command in ('laptop-link', 'linkctl'):
                 target = folder / 'bin' / (command + '-' + arch)
@@ -322,7 +324,7 @@ def package(repo, output, *, python_archives, wheelhouses, key_file, ssh_identit
         (private_folder / 'KEEP PRIVATE.txt').write_text(
             'This folder contains Pi credentials. Keep it private. Extract beside the program kit,\n'
             'then run Setup MacBook.command. Do not share with public releases or source control.\n')
-        (folder / 'README.txt').write_text(README)
+        (folder / 'README.txt').write_text(README.replace('@WIRE_VERSION@', str(wire_version)))
         for name, operation in (('Setup MacBook.command', 'setup'),
                                 ('Start Ground Station.command', 'start')):
             path = folder / name
@@ -352,10 +354,10 @@ def package(repo, output, *, python_archives, wheelhouses, key_file, ssh_identit
                 'calibration, power-cycle startup and flight qualification are not implied.\n')
         # Every executable is compiled from the manifested snapshot, so later
         # additions, edits or deletions in the live checkout cannot change it.
-        manifest = dict(schema='dtr.macbook-transfer.v1', wire_version=4, minimum_macos=13,
+        manifest = dict(schema='dtr.macbook-transfer.v1', wire_version=wire_version, minimum_macos=13,
                         created_at=datetime.now(timezone.utc).isoformat(),
                         includes_credentials=False, includes_recordings=False,
-                        first_macbook_launch_verified=False, motor_execution_available=False,
+                        first_macbook_launch_verified=False, motor_execution_available=False if wire_version == 4 else None,
                         files={p.relative_to(folder).as_posix(): digest(p)
                                for p in sorted(folder.rglob('*')) if p.is_file()})
         (folder / 'MANIFEST.json').write_text(json.dumps(manifest, indent=2) + '\n')
