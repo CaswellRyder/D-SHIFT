@@ -755,10 +755,16 @@ func (c *Client) Mode(ctx context.Context, mode string) (protocol.Receipt, error
 }
 
 func takingOver(p protocol.ManualPayload) bool {
-	return p.Hold && (p.Forward != 0 || p.Right != 0 || p.Up != 0 || p.Yaw != 0)
+	return p.Hold && (p.Forward != 0 || p.Right != 0 || p.Up != 0 || p.Yaw != 0 || p.Fan == "suction" || p.Fan == "blow")
 }
 
 func ValidManual(p protocol.ManualPayload) bool {
+	if p.Fan != "" && p.Fan != "off" && p.Fan != "suction" && p.Fan != "blow" {
+		return false
+	}
+	if !p.Hold && p.Fan != "" && p.Fan != "off" {
+		return false
+	}
 	if p.ArmHold && (!p.Hold || takingOver(p)) {
 		return false
 	}

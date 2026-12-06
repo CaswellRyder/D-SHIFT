@@ -11,6 +11,18 @@
 #define DTR_BENCH_DRY_RUN 0
 #endif
 
+// 1 = 4-fan centerline blimp (Black deck Z, Yellow tail Yaw, Yellow mid-aft X, White front Capture/Score).
+// 0 = legacy differential left/right bench layout.
+#ifndef DTR_AIRFRAME_4FAN
+#define DTR_AIRFRAME_4FAN 1
+#endif
+
+// 1 = 3D bidirectional micro ESC PWM (1500 us neutral, 1500 +/- PWM_3D_HALF_SPAN_US).
+// 0 = 1D unidirectional ESC PWM (1000 us idle, 1000..PWM_MAX_US).
+#ifndef DTR_ESC_3D_MODE
+#define DTR_ESC_3D_MODE 1
+#endif
+
 namespace dtr {
 
 // ---- I2C slave (Pi is the master) -------------------------------------------
@@ -21,24 +33,60 @@ constexpr uint32_t I2C_HZ = 100000;
 
 // ---- ESC outputs (50 Hz, 14-bit LEDC) ---------------------------------------
 constexpr int kMotorCount = 4;
-constexpr int MOTOR_LEFT = 0;     // GPIO1 / D0, left thrust
-constexpr int MOTOR_RIGHT = 1;    // GPIO2 / D1, right thrust
-constexpr int MOTOR_FORWARD = 2;  // GPIO4 / D3, forward thrust
-constexpr int MOTOR_AUX = 3;      // GPIO7 / D8, auxiliary / capture fan
+// Physical 4-fan centerline channel map (same XIAO header pins: D0, D1, D3, D8).
+constexpr int MOTOR_LIFT = 0;     // GPIO1 / D0: Black recessed deck fan (Altitude Z)
+constexpr int MOTOR_YAW = 1;      // GPIO2 / D1: Yellow rear tail fan (Yaw, 90 deg lateral on rear boom)
+constexpr int MOTOR_FORWARD = 2;  // GPIO4 / D3: Yellow mid-aft fan (Forward / Brake X)
+constexpr int MOTOR_CAPTURE = 3;  // GPIO7 / D8: White front fan (Capture suction / Score blow)
+// Legacy aliases preserved for shared diagnostics and host tests.
+constexpr int MOTOR_LEFT = MOTOR_LIFT;
+constexpr int MOTOR_RIGHT = MOTOR_YAW;
+constexpr int MOTOR_AUX = MOTOR_CAPTURE;
 constexpr int ESC_PIN[kMotorCount] = {1, 2, 4, 7};
+
 constexpr uint32_t PWM_HZ = 50;
 constexpr uint8_t PWM_BITS = 14;
 constexpr uint32_t PWM_PERIOD_US = 20000;
+
+// 1D unidirectional ESC bounds (conservative 25% cap).
 constexpr uint16_t PWM_MIN_US = 1000;
-// Conservative 25% cap. Raise only after tethered testing proves it necessary.
 constexpr uint16_t PWM_MAX_US = 1250;
+
+// 3D bidirectional micro ESC bounds (conservative +/-30% cap for FDM 3-blade props on 18000KV).
+constexpr uint16_t PWM_3D_NEUTRAL_US = 1500;
+constexpr uint16_t PWM_3D_HALF_SPAN_US = 150;  // 1350..1650 us; raise only after tethered tests
+
+// Per-channel bidirectional capability and spin polarity (+1 normal, -1 inverted).
+#if DTR_ESC_3D_MODE
+constexpr bool kMotorBidirectional[kMotorCount] = {true, true, true, true};
+#else
+constexpr bool kMotorBidirectional[kMotorCount] = {false, false, false, false};
+#endif
+constexpr int8_t kMotorInvert[kMotorCount] = {1, 1, 1, 1};
+
+// ---- Micro-brushless / cambered 3-blade prop conditioning -------------------
+// Curved 3-blade props deliver ~55-65% thrust in reverse: compensate asymmetrically.
+constexpr float kMotorFwdScale[kMotorCount] = {1.0f, 1.0f, 1.0f, 1.0f};
+constexpr float kMotorRevScale[kMotorCount] = {1.25f, 1.35f, 1.30f, 1.25f};
+// Sensorless 18000KV minimum spin floor & neutral deadband to prevent low-RPM cogging.
+constexpr float kMotorDeadband = 0.02f;
+constexpr float kMotorMinSpin[kMotorCount] = {0.08f, 0.08f, 0.08f, 0.10f};
+// Zero-crossing dwell and cross-motor reversal stagger (prevents ESC desync and supply brownouts).
+constexpr uint32_t kZeroCrossDwellMs = 80;
+constexpr uint32_t kReversalStaggerMs = 40;
+
+// ---- Centerline aerodynamic coupling & hover feedforward trims --------------
+// PROVISIONAL — measure empirically during tethered flight.
+constexpr float kHoverTrimZ = 0.0f;               // steady lift trim when ballast is negatively buoyant
+constexpr float kFrontFanSuctionCounterX = 0.10f; // mid-aft counter-thrust when front white fan sucks
+constexpr float kFrontFanBlowCounterX = -0.10f;   // mid-aft counter-thrust when front white fan blows
 
 // ---- Physical enable ----------------------------------------------------------
 // D9 / GPIO8, INPUT_PULLUP, normally-open switch to GND. Open = hard cutoff.
 constexpr int ENABLE_PIN = 8;
 
 // ---- Timing -----------------------------------------------------------------
-constexpr uint32_t kControlPeriodMs = 20;    // 50 Hz guidance + slew
+constexpr uint32_t kControlPeriodMs = 20;    // 50 Hz guidance + slew + conditioning
 constexpr uint32_t kE1TimeoutMs = 250;       // E1 silence longer than this = FAILSAFE
 constexpr uint32_t kManualLeaseMaxMs = 250;  // cap on ttl_10ms * 10
 constexpr uint32_t kE2TimeoutMs = 400;       // live vision freshness
@@ -47,15 +95,28 @@ constexpr bool kRequireSwitchCycleOnSessionChange = true;
 constexpr uint32_t kSwitchDebounceMs = 40;    // stable D9 open, then stable closed, clears a cycle
 constexpr uint32_t kAutoEntryWindowMs = 400;  // AUTO request expires without fresh 'V' E2 by then
 
-// ---- Slew rates (full scale per second) -------------------------------------
-constexpr float kStopSlewPerS = 5.0f;       // magnitude decrease (all modes)
-constexpr float kManualSlewPerS = 4.0f;     // manual magnitude increase
-constexpr float kAutoAccelSlewPerS = 2.0f;  // auto magnitude increase
-constexpr uint32_t kMaxSlewDtMs = 100;      // clamp dt after a stalled loop
+// ---- Boom-safe per-axis slew rates (full scale per second) ------------------
+constexpr float kStopSlewPerS = 5.0f;         // fast magnitude decrease (all modes)
+constexpr float kManualSlewPerS = 4.0f;       // legacy/max manual magnitude increase
+constexpr float kManualFwdSlewPerS = 3.0f;
+constexpr float kManualLiftSlewPerS = 3.0f;
+constexpr float kManualYawSlewPerS = 2.5f;    // gentler on 25 cm rear boom
+constexpr float kAutoAccelSlewPerS = 2.0f;    // legacy/max auto magnitude increase
+constexpr float kAutoFwdSlewPerS = 1.8f;
+constexpr float kAutoLiftSlewPerS = 1.5f;
+constexpr float kAutoYawSlewPerS = 1.6f;      // damps pendulum swing under helium envelope
+constexpr float kFanRampUpPerS = 3.33f;       // ~300 ms soft-start ramp on front capture fan
+constexpr float kFanRampDownPerS = 5.0f;
+constexpr uint32_t kMaxSlewDtMs = 100;        // clamp dt after a stalled loop
 
 // ---- Autonomous guidance ----------------------------------------------------
 // PROVISIONAL — tune during tethered flight
 constexpr float kYawKpPerDeg = 0.02f;         // 10 deg error -> 0.20 yaw
+constexpr float kYawKdPerDegS = 0.003f;       // gentle vision-rate damping (until IMU added)
+constexpr float kYawRateFilterAlpha = 0.35f;  // low-pass smoothing on vision dyaw/dt
+constexpr float kYawDampMaxCmd = 0.15f;       // cap derivative contribution
+constexpr uint32_t kYawRateMinDtMs = 30;
+constexpr uint32_t kYawRateMaxDtMs = 350;
 constexpr float kYawDeadbandDeg = 2.0f;
 constexpr float kYawMaxCmd = 0.45f;
 constexpr float kYawGateDeg = 12.0f;          // forward drive only inside this cone
@@ -74,6 +135,7 @@ constexpr float kFanForward = 0.2f;
 constexpr float kEnterForward = 0.35f;
 constexpr float kEnterCoastForward = 0.2f;
 constexpr uint32_t kEnterCoastMs = 1500;
+constexpr uint32_t kEnterBlowMs = 1000;       // reverse blow pulse after GOAL coast to eject balloon
 constexpr float kAvoidYaw = 0.35f;
 // PROVISIONAL — tune during tethered flight
 constexpr float kSearchYaw = 0.35f;
@@ -82,7 +144,8 @@ constexpr uint32_t kSearchObserveMs = 1000;
 constexpr uint32_t kSearchMaxSteps = 6;
 // PROVISIONAL — tune during tethered flight
 constexpr float kAutoAuthority = 0.6f;        // max |axis| any AUTO command may reach
-constexpr float kFanThrottle = 0.5f;          // aux ESC level when the fan is on
+constexpr float kFanThrottle = 0.5f;          // front capture fan suction level (+0.5)
+constexpr float kFanBlowThrottle = -0.55f;    // front capture fan reverse blow level (-0.55)
 
 }  // namespace dtr
 

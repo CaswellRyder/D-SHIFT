@@ -248,12 +248,20 @@ func (c *Captures) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/api/captures/start", "/api/captures/config":
+	case "/api/captures/start", "/api/captures/config", "/api/captures/mission-event":
 		allowed := map[string]bool{"diagnostic": true, "distance_m": true, "target_label": true, "expected_count": true, "scene": true, "notes": true, "data_purpose": true, "session_group": true}
 		path := "/api/capture"
 		if strings.HasSuffix(r.URL.Path, "/config") {
 			allowed = map[string]bool{"phase": true, "goal_color": true}
 			path = "/api/config"
+		} else if strings.HasSuffix(r.URL.Path, "/mission-event") {
+			allowed = map[string]bool{"event": true}
+			path = "/api/mission-event"
+			var ev string
+			if rawEv, ok := body["event"]; !ok || json.Unmarshal(rawEv, &ev) != nil || (ev != "captured" && ev != "scored") {
+				http.Error(w, "invalid mission event", 400)
+				return
+			}
 		}
 		for k := range body {
 			if !allowed[k] {

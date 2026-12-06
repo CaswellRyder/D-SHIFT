@@ -44,7 +44,10 @@ constexpr uint8_t E1_RESET_ESTOP = 0x04;
 constexpr uint8_t E1_SESSION_SYNC = 0x08;
 constexpr uint8_t E1_ARM_HOLD = 0x10;
 constexpr uint8_t E1_DISARM_REQ = 0x20;
-constexpr uint8_t E1_RESERVED = 0xC0;
+constexpr uint8_t E1_FAN_SUCTION = 0x40;
+constexpr uint8_t E1_FAN_BLOW = 0x80;
+constexpr uint8_t E1_FAN_MASK = E1_FAN_SUCTION | E1_FAN_BLOW;
+constexpr uint8_t E1_RESERVED = 0x00;
 // E2 flags
 constexpr uint8_t E2_YAW_VALID = 0x01;
 constexpr uint8_t E2_ELEV_VALID = 0x02;
@@ -243,6 +246,11 @@ inline Reject decode_e1(const uint8_t* p, E1Frame& out) {
   if (e.session == 0) return Reject::SESSION;
   if (e.requested_mode > static_cast<uint8_t>(Mode::AUTO)) return Reject::BAD_OP;
   if (e.flags & E1_RESERVED) return Reject::BAD_FRAME;
+  if ((e.flags & E1_FAN_MASK) == E1_FAN_MASK) return Reject::BAD_FRAME;
+  if ((e.flags & E1_FAN_MASK) != 0 &&
+      (!e.has(E1_DEADMAN) || e.mode() != Mode::MANUAL || e.has(E1_ARM_HOLD) || e.has(E1_DISARM_REQ))) {
+    return Reject::BAD_FRAME;
+  }
   if (!axis_ok(e.forward_milli) || !axis_ok(e.right_milli) || !axis_ok(e.up_milli) ||
       !axis_ok(e.yaw_milli)) {
     return Reject::BAD_FRAME;

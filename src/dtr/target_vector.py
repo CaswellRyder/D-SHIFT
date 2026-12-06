@@ -52,7 +52,7 @@ import math
 class VectorCreator:
     # ADAPTED: calibration and dimensions come from the runtime lens.
     def __init__(self, lens, sizes, origin=None, pass_through_margin_m=0.0,
-                 triangle_point_down=True):
+                 triangle_point_down=True, mount=None):
         self.IMAGE_WIDTH, self.IMAGE_HEIGHT = lens.width, lens.height
         self.FX, self.FY = lens.K[0, 0], lens.K[1, 1]
         self.CX, self.CY = lens.K[0, 2], lens.K[1, 2]
@@ -61,6 +61,7 @@ class VectorCreator:
         self.ORIGIN_X, self.ORIGIN_Y = origin or (None, None)
         self.PASS_THROUGH_MARGIN_M = pass_through_margin_m
         self.sizes = sizes
+        self.mount = mount
         # ADAPTED: use measured outer sizes (configs/target_sizes.json); Connor used square .6096,
         # circle .9271 (inside diameter), triangle 1.5146, balloon .762.
         self.TARGET_HEIGHT_M = {label: s.get('height_m', s['width_m'])
@@ -74,10 +75,11 @@ class VectorCreator:
             for label, h in self.TARGET_HEIGHT_M.items()}
 
     # ADAPTED: flight-loop wrapper; box middle + centre-line height in, None when unusable.
-    def vector_for(self, label, box, center_height_px=None):
+    def vector_for(self, label, box, center_height_px=None, *, triangle_point_down=None):
         h = box[3] - box[1] if center_height_px is None else center_height_px
         try:
-            result = self.target_vector((box[0]+box[2])/2, (box[1]+box[3])/2, label, h)
+            result = self.target_vector((box[0]+box[2])/2, (box[1]+box[3])/2, label, h,
+                                        triangle_point_down=triangle_point_down)
             if not all(math.isfinite(v) for v in result):
                 return None
             return dict(zip(('yaw_deg', 'elev_m', 'travel_m'), result))
@@ -145,7 +147,8 @@ class VectorCreator:
     #############################################
     #### ---------- main function ---------- ####
     #############################################
-    def target_vector(self, x_pix_cord, y_pix_cord, goal_type, goal_height_px):
+    def target_vector(self, x_pix_cord, y_pix_cord, goal_type, goal_height_px, *,
+                      triangle_point_down=None):
         if goal_type not in self.TARGET_HEIGHT_M:
             raise ValueError(f"unknown goal_type {goal_type!r}, use one of {list(self.TARGET_HEIGHT_M)}")
         if goal_height_px <= 0:
@@ -163,10 +166,23 @@ class VectorCreator:
         # 3) offsets in meters
         right = xf * depth                                 # right of the camera axis
         up = (yo - yf) * depth                             # box middle, above the heading
+        aim_below_middle = self.AIM_BELOW_MIDDLE_M[goal_type]
+        if triangle_point_down is not None and goal_type.endswith('triangle'):
+            aim_below_middle = (-1 if triangle_point_down else 1) * self.TARGET_HEIGHT_M[goal_type] / 6
+        aimed_up = up - aim_below_middle
 
-        # 4) outputs
+        # 4) outputs (apply calibrated camera-to-body/funnel mount transform when present)
+        if self.mount is not None and getattr(self.mount, 'calibrated', False):
+            body_fwd, body_right, body_up = self.mount.transform((right, -aimed_up, depth))
+            if body_fwd <= 1e-6:
+                raise ValueError("target is not ahead of body reference")
+            yaw_deg = math.degrees(math.atan2(body_right, body_fwd))
+            elev_change_m = float(body_up)
+            travel_m = math.hypot(body_right, body_fwd) + self.PASS_THROUGH_MARGIN_M
+            return yaw_deg, elev_change_m, travel_m
+
         yaw_deg = math.degrees(math.atan2(right, depth) - math.atan(xo))
-        elev_change_m = up - self.AIM_BELOW_MIDDLE_M[goal_type]
+        elev_change_m = aimed_up
         travel_m = math.hypot(right, depth) + self.PASS_THROUGH_MARGIN_M
         return yaw_deg, elev_change_m, travel_m
 # ===== END Connor's solution =====

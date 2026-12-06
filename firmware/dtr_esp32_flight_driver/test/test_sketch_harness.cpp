@@ -83,8 +83,9 @@ int main() {
   CHECK(shim::ledc_attach_calls == 0 && shim::ledc_write_calls == 0);
   CHECK(Serial.output.find("DRY RUN") != std::string::npos);
 #else
+  const uint32_t expected_idle_duty = duty_for_pulse_us(idle_pulse_us_for_channel(0));
   CHECK(shim::ledc_attach_calls == 4);
-  for (int pin : {1, 2, 4, 7}) CHECK(shim::ledc_attached[static_cast<uint8_t>(pin)] && duty(pin) == 819);
+  for (int pin : {1, 2, 4, 7}) CHECK(shim::ledc_attached[static_cast<uint8_t>(pin)] && duty(pin) == expected_idle_duty);
 #endif
 
   E3Frame s = master_read();
@@ -108,9 +109,15 @@ int main() {
   for (int i = 0; i < 8; ++i) s = cycle(2, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID, 600, 20);
   CHECK((s.flags & E3_MANUAL_FRESH) && s.ack_result == static_cast<uint8_t>(AckResult::APPLIED));
 #if DTR_BENCH_DRY_RUN
-  CHECK(shim::ledc_write_calls == 0 && hal.last.m[MOTOR_LEFT] == 600);
+  CHECK(shim::ledc_write_calls == 0 && hal.last.m[MOTOR_LIFT] >= 550);
 #else
-  CHECK(duty(1) == duty_for_pulse_us(pulse_us_for(600)) && duty(2) == duty(1) && duty(4) == 819);
+#if DTR_AIRFRAME_4FAN
+  CHECK(duty(1) == duty_for_pulse_us(pulse_us_for_channel(MOTOR_LIFT, hal.last.m[MOTOR_LIFT])) &&
+        duty(1) > expected_idle_duty && duty(2) == expected_idle_duty && duty(4) == expected_idle_duty);
+#else
+  CHECK(duty(1) == duty_for_pulse_us(pulse_us_for_channel(0, 600)) && duty(2) == duty(1) &&
+        duty(4) == expected_idle_duty);
+#endif
 #endif
 
   // AUTO with live vision, then instant manual takeover.
@@ -146,7 +153,7 @@ int main() {
 #if DTR_BENCH_DRY_RUN
   CHECK(hal.last.zero());
 #else
-  for (int pin : {1, 2, 4, 7}) CHECK(duty(pin) == 819);
+  for (int pin : {1, 2, 4, 7}) CHECK(duty(pin) == expected_idle_duty);
 #endif
 
   // RX ring overflow: newest frames dropped and counted; the sticky E-stop bit survives.
@@ -185,12 +192,13 @@ int main() {
   for (int i = 0; i < 44; ++i) s = cycle(7, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID | E1_ARM_HOLD, 0, 20);
   CHECK(s.flags & E3_ARMED);
   for (int i = 0; i < 8; ++i) s = cycle(7, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID, 600, 20);
-  CHECK(duty(1) == duty_for_pulse_us(pulse_us_for(600)) && outputsReady && !hal.hwFault());
+  CHECK(duty(1) == duty_for_pulse_us(pulse_us_for_channel(MOTOR_LIFT, hal.last.m[MOTOR_LIFT])) &&
+        duty(1) > expected_idle_duty && outputsReady && !hal.hwFault());
 
   // (a) A throttle write fails but the idle fallback succeeds: every channel
   // idles, arming is inhibited, no hardware fault.
-  const uint32_t idle = duty_for_pulse_us(PWM_MIN_US);
-  shim::ledc_write_hook = [idle](uint8_t pin, uint32_t d) { return !(pin == 2 && d != idle); };
+  const uint32_t idle = expected_idle_duty;
+  shim::ledc_write_hook = [idle](uint8_t pin, uint32_t d) { return !(pin == 1 && d != idle); };
   Serial.output.clear();
   cycle(7, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID, 700, 20);
   s = master_read();

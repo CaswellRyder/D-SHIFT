@@ -335,11 +335,25 @@ static void test_e1_validation() {
   e = base;
   e.requested_mode = 4;
   CHECK(e1_verdict(e) == Reject::BAD_OP);
-  for (uint8_t bit : {u8(0x40), u8(0x80)}) {
+  for (uint8_t bit : {u8(0x40), u8(0x80), u8(0xC0)}) {
     e = base;
-    e.flags = bit;
+    e.flags = bit;  // manual fan flags without DEADMAN (or both together) rejected
     CHECK(e1_verdict(e) == Reject::BAD_FRAME);
   }
+  // Valid manual fan flags require DEADMAN + MANUAL + no ARM_HOLD/DISARM_REQ.
+  e = base;
+  e.flags = E1_DEADMAN | E1_FAN_SUCTION;
+  CHECK(e1_verdict(e) == Reject::NONE);
+  e.flags = E1_DEADMAN | E1_FAN_BLOW;
+  CHECK(e1_verdict(e) == Reject::NONE);
+  e.flags = E1_DEADMAN | E1_FAN_SUCTION | E1_FAN_BLOW;
+  CHECK(e1_verdict(e) == Reject::BAD_FRAME);
+  e.flags = E1_DEADMAN | E1_ARM_HOLD | E1_FAN_SUCTION;
+  CHECK(e1_verdict(e) == Reject::BAD_FRAME);
+  e = base;
+  e.requested_mode = m8(Mode::AUTO);
+  e.flags = E1_DEADMAN | E1_FAN_SUCTION;
+  CHECK(e1_verdict(e) == Reject::BAD_FRAME);
   e = base;
   e.forward_milli = 10;  // axes without MANUAL_AXES_VALID
   CHECK(e1_verdict(e) == Reject::BAD_FRAME);
@@ -591,6 +605,39 @@ static void test_guidance() {
       decoded(pi.e2(Cmd::FAN_ON, E2_FOLLOW_FRESH, 0, kMissingSigned, kMissingTravel, 10, kSourceSim)), true, 78020);
   CHECK(sim.neutral() && !sim.fan_on);
 
+  // Vision-rate yaw damping: closing bearing reduces turning command vs static error.
+  {
+    AutoGuidance damp;
+    const BodyCmd s1 = damp.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 1000, 0)), true, 90000);
+    // Bearing shrinks from 10.0 deg to 7.0 deg over 100 ms (-30 deg/s closing rate).
+    const BodyCmd s2 = damp.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 700, 0)), true, 90100);
+    const float pure_p = AutoGuidance::yaw_cmd(7.0f, 1.0f);
+    CHECK(s1.yaw > pure_p);
+    CHECK(s2.yaw < pure_p && s2.yaw > 0.0f);
+    CHECK(damp.yaw_rate_deg_s() < 0.0f);
+  }
+
+  // GOAL phase ENTER: coasts with suction, then pulses reverse blow to eject balloon.
+  {
+    AutoGuidance goal_ag;
+    BodyCmd g1 = goal_ag.update(
+        decoded(pi.e2(Cmd::ENTER, E2_FOLLOW_FRESH | E2_FAN_REQUESTED, 0, 0, 80, 20, kSourceVision, Phase::GOAL)),
+        true, 95000);
+    CHECK(g1.forward > 0.0f && g1.fan > 0.0f && g1.fan_on);
+    BodyCmd g2 = goal_ag.update(
+        decoded(pi.e2(Cmd::ENTER, E2_FAN_REQUESTED, 0, 0, 40, 20, kSourceVision, Phase::GOAL)), true, 95020);
+    CHECK(goal_ag.coasting() && g2.forward > 0.0f && g2.fan > 0.0f);
+    // After coast finishes, blow reverses for kEnterBlowMs while forward is neutral.
+    BodyCmd g3 = goal_ag.update(
+        decoded(pi.e2(Cmd::ENTER, E2_FAN_REQUESTED, 0, 0, 40, 20, kSourceVision, Phase::GOAL)),
+        true, 95020 + kEnterCoastMs);
+    CHECK(g3.neutral() && g3.fan < 0.0f && g3.fan_on);
+    BodyCmd g4 = goal_ag.update(
+        decoded(pi.e2(Cmd::ENTER, E2_FAN_REQUESTED, 0, 0, 40, 20, kSourceVision, Phase::GOAL)),
+        true, 95020 + kEnterCoastMs + kEnterBlowMs);
+    CHECK(g4.neutral() && !g4.fan_on && g4.fan == 0.0f);
+  }
+
   // Authority: no command, however extreme, exceeds kAutoAuthority.
   float peak = 0.0f;
   for (int yaw = -18000; yaw <= 18000; yaw += 750) {
@@ -608,6 +655,92 @@ static void test_guidance() {
 
 // ======================================================= mixer + slew ==
 static void test_mixer_and_slew() {
+#if DTR_AIRFRAME_4FAN
+  // Physical 4-fan centerline layout:
+  // m[0] = Black deck Lift Z, m[1] = Yellow tail Yaw, m[2] = Yellow mid-aft Fwd, m[3] = White front Capture.
+  BodyCmd c;
+  c.up = 0.5f;
+  MotorOutputs o = mix(c);
+  CHECK(o.m[MOTOR_LIFT] > 400 && o.m[MOTOR_YAW] == 0 && o.m[MOTOR_FORWARD] == 0 && o.m[MOTOR_CAPTURE] == 0);
+
+  // Neutral deadband stays exact 0; small non-zero command jumps above sensorless cogging floor.
+  c = BodyCmd();
+  c.yaw = 0.01f;
+  CHECK(mix(c).zero());
+  c.yaw = 0.05f;
+  o = mix(c);
+  CHECK(o.m[MOTOR_YAW] >= static_cast<int16_t>(kMotorMinSpin[MOTOR_YAW] * 1000.0f));
+
+  // Asymmetric curved 3-blade prop gain in 3D mode: reverse yaw scales higher than forward yaw.
+  c = BodyCmd();
+  c.yaw = 0.30f;
+  const int16_t fwd_yaw = mix(c).m[MOTOR_YAW];
+  c.yaw = -0.30f;
+  const int16_t rev_yaw = mix(c).m[MOTOR_YAW];
+#if DTR_ESC_3D_MODE
+  CHECK(fwd_yaw > 0 && rev_yaw < 0 && -rev_yaw > fwd_yaw);
+  // Active descent and forward braking work in 3D mode.
+  c = BodyCmd();
+  c.up = -0.4f;
+  c.forward = -0.4f;
+  o = mix(c);
+  CHECK(o.m[MOTOR_LIFT] < 0 && o.m[MOTOR_FORWARD] < 0);
+  CHECK(pulse_us_for_channel(MOTOR_YAW, 0) == PWM_3D_NEUTRAL_US);
+  CHECK(pulse_us_for_channel(MOTOR_YAW, 1000) == PWM_3D_NEUTRAL_US + PWM_3D_HALF_SPAN_US);
+  CHECK(pulse_us_for_channel(MOTOR_YAW, -1000) == PWM_3D_NEUTRAL_US - PWM_3D_HALF_SPAN_US);
+#else
+  CHECK(fwd_yaw > 0 && rev_yaw == 0);
+  c = BodyCmd();
+  c.up = -0.7f;
+  c.forward = -0.5f;
+  CHECK(mix(c).zero());
+  CHECK(pulse_us_for_channel(MOTOR_LIFT, 0) == PWM_MIN_US);
+  CHECK(pulse_us_for_channel(MOTOR_LIFT, 1000) == PWM_MAX_US);
+#endif
+
+  // Front capture fan aerodynamic coupling feedforward onto mid-aft forward fan.
+  c = BodyCmd();
+  c.fan = kFanThrottle;
+  c.fan_on = true;
+  o = mix(c);
+  CHECK(o.m[MOTOR_CAPTURE] > 400 && o.m[MOTOR_FORWARD] > 0);
+#if DTR_ESC_3D_MODE
+  c.fan = kFanBlowThrottle;
+  o = mix(c);
+  CHECK(o.m[MOTOR_CAPTURE] < -400 && o.m[MOTOR_FORWARD] < 0);
+#endif
+
+  // Stateful MotorConditioner: zero-crossing dwell + cross-motor reversal stagger.
+#if DTR_ESC_3D_MODE
+  {
+    MotorConditioner cond;
+    BodyCmd pos;
+    pos.yaw = 0.4f;
+    pos.forward = 0.4f;
+    MotorOutputs out = cond.step(pos, false, 1000);
+    CHECK(out.m[MOTOR_YAW] > 0 && out.m[MOTOR_FORWARD] > 0);
+    // Both axes command opposite sign simultaneously.
+    BodyCmd neg;
+    neg.yaw = -0.4f;
+    neg.forward = -0.4f;
+    out = cond.step(neg, false, 1020);
+    CHECK(out.m[MOTOR_YAW] == 0 && out.m[MOTOR_FORWARD] == 0);
+    CHECK(cond.dwelling(MOTOR_YAW) && cond.dwelling(MOTOR_FORWARD));
+    // Still inside 80 ms dwell at t=1080: both remain neutral.
+    out = cond.step(neg, false, 1080);
+    CHECK(out.m[MOTOR_YAW] == 0 && out.m[MOTOR_FORWARD] == 0);
+    // At t=1100 (80 ms dwell elapsed): stagger allows ONLY the first motor to reverse!
+    out = cond.step(neg, false, 1100);
+    CHECK(out.m[MOTOR_YAW] < 0 && out.m[MOTOR_FORWARD] == 0);
+    // 20 ms later (inside 40 ms stagger): second motor still waits at neutral.
+    out = cond.step(neg, false, 1120);
+    CHECK(out.m[MOTOR_YAW] < 0 && out.m[MOTOR_FORWARD] == 0);
+    // 40 ms after first reversal (t=1140): second motor now reverses cleanly!
+    out = cond.step(neg, false, 1140);
+    CHECK(out.m[MOTOR_YAW] < 0 && out.m[MOTOR_FORWARD] < 0);
+  }
+#endif
+#else
   BodyCmd c;
   c.up = 0.3f;
   c.yaw = 0.2f;
@@ -642,7 +775,7 @@ static void test_mixer_and_slew() {
   c.forward = 0.42f;
   c.fan_on = true;
   o = mix(c);
-  CHECK(o.m[MOTOR_FORWARD] == 420 && o.m[MOTOR_AUX] == static_cast<uint16_t>(kFanThrottle * 1000.0f));
+  CHECK(o.m[MOTOR_FORWARD] == 420 && o.m[MOTOR_AUX] == static_cast<int16_t>(kFanThrottle * 1000.0f));
   c = BodyCmd();
   c.up = 0.6f;
   o = mix(c);
@@ -651,6 +784,7 @@ static void test_mixer_and_slew() {
   CHECK(pulse_us_for(0) == PWM_MIN_US && pulse_us_for(1000) == PWM_MAX_US && pulse_us_for(5000) == PWM_MAX_US);
   CHECK(pulse_us_for(500) == 1125);
   CHECK(duty_for_pulse_us(1000) == 819 && duty_for_pulse_us(1250) == 1024);
+#endif
 
   // Slew: increases at up_rate, decreases at down_rate, sign change splits.
   CHECK_NEAR(slew_axis(0.0f, 1.0f, 4.0f, 5.0f, 0.02f), 0.08f, 1e-6);
@@ -853,13 +987,28 @@ static void test_manual_flight() {
   E3Frame s = rig.st();
   CHECK(s.ack_result == a8(AckResult::APPLIED) && (s.flags & E3_MANUAL_FRESH));
   MotorOutputs o = rig.a.outputs();
+#if DTR_AIRFRAME_4FAN
+  CHECK(o.m[MOTOR_LIFT] > 450 && o.m[MOTOR_YAW] == 0 && o.m[MOTOR_FORWARD] == 0);
+#else
   CHECK(o.m[MOTOR_LEFT] == 500 && o.m[MOTOR_RIGHT] == 500 && o.m[MOTOR_FORWARD] == 0);
+#endif
   CHECK(rig.max_jump <= kManualSlewPerS * 0.02f + 1e-4f);
 
   // Forward + yaw.
   rig.run(400, [&] { rig.send(pi.manual(600, 0, 0, 300)); });
   o = rig.a.outputs();
+#if DTR_AIRFRAME_4FAN
+  CHECK(o.m[MOTOR_FORWARD] > 550 && o.m[MOTOR_YAW] > 250 && o.m[MOTOR_LIFT] == 0);
+  // Manual fan suction and blow with DEADMAN.
+  rig.run(400, [&] { rig.send(pi.e1(Mode::MANUAL, E1_DEADMAN | E1_FAN_SUCTION)); });
+  CHECK((rig.st().flags & E3_FAN_ACTIVE) && rig.a.outputs().m[MOTOR_CAPTURE] > 400);
+#if DTR_ESC_3D_MODE
+  rig.run(500, [&] { rig.send(pi.e1(Mode::MANUAL, E1_DEADMAN | E1_FAN_BLOW)); });
+  CHECK((rig.st().flags & E3_FAN_ACTIVE) && rig.a.outputs().m[MOTOR_CAPTURE] < -400);
+#endif
+#else
   CHECK(o.m[MOTOR_FORWARD] == 600 && o.m[MOTOR_LEFT] == 300 && o.m[MOTOR_RIGHT] == 0);
+#endif
 
   // Release (no axes): ramps to neutral, stays armed.
   rig.run(400, [&] { rig.send(pi.manual_idle()); });
@@ -942,7 +1091,16 @@ static void test_auto_and_takeover() {
   CHECK(b.yaw > 0.0f && b.forward > 0.0f && b.up < 0.0f);
   CHECK(rig.max_jump <= kStopSlewPerS * 0.02f + 1e-4f);
   MotorOutputs o = rig.a.outputs();
+#if DTR_AIRFRAME_4FAN
+  CHECK(o.m[MOTOR_FORWARD] > 0 && o.m[MOTOR_YAW] > 0);
+#if DTR_ESC_3D_MODE
+  CHECK(o.m[MOTOR_LIFT] < 0);
+#else
+  CHECK(o.m[MOTOR_LIFT] == 0);
+#endif
+#else
   CHECK(o.m[MOTOR_FORWARD] > 0 && o.m[MOTOR_LEFT] > o.m[MOTOR_RIGHT]);
+#endif
 
   // E2 goes stale inside AUTO: ramps to neutral, stays AUTO, VISION_FRESH=0.
   rig.run(600, [&] { rig.send(pi.autonomy()); });
@@ -1095,7 +1253,7 @@ static void test_pause_estop_failsafe() {
     CHECK(rig.a.stopping() && rig.a.outputs().m[MOTOR_LEFT] == 1000);
     rig.max_jump = 0.0f;
     rig.run(100, [&] { rig.send(pi.pause()); });
-    const uint16_t mid = rig.a.outputs().m[MOTOR_LEFT];
+    const int16_t mid = rig.a.outputs().m[MOTOR_LEFT];
     CHECK(mid > 0 && mid < 1000);
     rig.run(200, [&] { rig.send(pi.pause()); });
     CHECK(rig.a.outputs().zero() && !rig.a.stopping());
@@ -1352,7 +1510,11 @@ static void test_wraps() {
   bring_up_armed(rig, pi);
   CHECK(rig.now < 0x1000u);  // wrapped
   rig.run(300, [&] { rig.send(pi.manual(0, 0, 500, 0)); });
+#if DTR_AIRFRAME_4FAN
+  CHECK(rig.a.outputs().m[MOTOR_LIFT] > 450);
+#else
   CHECK(rig.a.outputs().m[MOTOR_LEFT] == 500);
+#endif
   rig.run(300);
   CHECK(rig.st().actual_mode == m8(Mode::FAILSAFE));
 

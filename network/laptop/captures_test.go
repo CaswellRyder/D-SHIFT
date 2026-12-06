@@ -141,3 +141,38 @@ func TestCaptureStartAcceptsUpstream202(t *testing.T) {
 		t.Fatal("successful asynchronous start rejected", err)
 	}
 }
+
+func TestMissionEventForwarding(t *testing.T) {
+	var gotPath, gotBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		var payload map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		gotBody = payload["event"]
+		w.WriteHeader(200)
+		w.Write([]byte(`{"ok":true,"phase":"goal"}`))
+	}))
+	defer upstream.Close()
+	c := &Captures{base: upstream.URL, client: upstream.Client(), host: "127.0.0.1:8782"}
+
+	req := httptest.NewRequest("POST", "http://127.0.0.1:8782/api/captures/mission-event", strings.NewReader(`{"event":"captured"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-DTR-Request", "1")
+	w := httptest.NewRecorder()
+	c.ServeHTTP(w, req)
+	if w.Code != 200 || gotPath != "/api/mission-event" || gotBody != "captured" {
+		t.Fatalf("mission-event forward failed: code=%d path=%q event=%q body=%q", w.Code, gotPath, gotBody, w.Body.String())
+	}
+
+	bad := httptest.NewRequest("POST", "http://127.0.0.1:8782/api/captures/mission-event", strings.NewReader(`{"event":"bogus"}`))
+	bad.Header.Set("Content-Type", "application/json")
+	bad.Header.Set("X-DTR-Request", "1")
+	bw := httptest.NewRecorder()
+	c.ServeHTTP(bw, bad)
+	if bw.Code != 400 {
+		t.Fatalf("expected 400 for invalid mission event, got %d (%q)", bw.Code, bw.Body.String())
+	}
+}

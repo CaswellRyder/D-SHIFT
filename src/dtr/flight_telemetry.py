@@ -158,13 +158,20 @@ class FlightTelemetry:
                       control_ready=False, blockers=blockers,
                       mission_status='legacy mission; SHOOT/VERIFY/post-score states not implemented',
                       transport='dry_run', transmitted=False)
-        return dict(coordinates=dict(target=target, avoid=avoid, selected=selected, status=status),
-                    controller_input=dict(status='unavailable', imu_yaw_deg=None,
-                                          altitude_m=None, sonar_held=None, battery_v=None,
-                                          manual=None, heartbeat_age_ms=None),
-                    mapping_status=self.mapping_status,
-                    outgoing=dict(wire_v2_jsonl=encode_v2(message), legacy_jsonl=encode(message), draft_packet=packet,
-                                  draft_jsonl=json.dumps(packet, separators=(',', ':'), allow_nan=False) + '\n'))
+        ultrasonic = row.get('ultrasonic')
+        sonar_held = None
+        if isinstance(ultrasonic, dict) and ultrasonic.get('fresh') and ultrasonic.get('range_cm') is not None:
+            sonar_held = bool(ultrasonic['range_cm'] <= 25.0)
+        out = dict(coordinates=dict(target=target, avoid=avoid, selected=selected, status=status),
+                   controller_input=dict(status='unavailable', imu_yaw_deg=None,
+                                         altitude_m=None, sonar_held=sonar_held, battery_v=None,
+                                         manual=None, heartbeat_age_ms=None),
+                   mapping_status=self.mapping_status,
+                   outgoing=dict(wire_v2_jsonl=encode_v2(message), legacy_jsonl=encode(message), draft_packet=packet,
+                                 draft_jsonl=json.dumps(packet, separators=(',', ':'), allow_nan=False) + '\n'))
+        if ultrasonic is not None:
+            out['ultrasonic'] = ultrasonic
+        return out
 
 
 def mapping_identity_paths(args):

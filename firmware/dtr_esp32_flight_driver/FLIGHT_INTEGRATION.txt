@@ -4,23 +4,43 @@ Replaces `esp32_manual_motors` once bench-verified. Wire contract: I2C v2, 24-by
 E1/E2 (Pi -> ESP) and E3 (ESP -> Pi), slave 0x42, 100 kHz, little endian, CRC-8
 (poly 0x07, init 0x00) over bytes 0..22.
 
-## Wiring (same harness as `esp32_manual_motors`; the team must verify it)
+## Wiring (4-fan centerline airframe, `DTR_AIRFRAME_4FAN=1`, default)
 
-| Signal | XIAO pin | GPIO |
-|---|---|---|
-| Pi pin 3 SDA | D4 | 5 |
-| Pi pin 5 SCL | D5 | 6 |
-| ESC left thrust | D0 | 1 |
-| ESC right thrust | D1 | 2 |
-| ESC forward thrust | D3 | 4 |
-| ESC aux / capture fan | D8 | 7 |
-| Enable switch (normally open, to GND) | D9 | 8 |
+| Signal | XIAO pin | GPIO | 4-fan role (`DTR_AIRFRAME_4FAN=1`) | Legacy role (`DTR_AIRFRAME_4FAN=0`) |
+|---|---|---|---|---|
+| Pi pin 3 SDA | D4 | 5 | I2C slave 0x42 SDA | I2C slave 0x42 SDA |
+| Pi pin 5 SCL | D5 | 6 | I2C slave 0x42 SCL | I2C slave 0x42 SCL |
+| ESC channel 0 | D0 | 1 | **Black deck lift (Z)** | Left thrust |
+| ESC channel 1 | D1 | 2 | **Yellow tail yaw** | Right thrust |
+| ESC channel 2 | D3 | 4 | **Yellow mid-aft forward (X)** | Forward thrust |
+| ESC channel 3 | D8 | 7 | **White front capture / score fan** | Aux / capture fan |
+| Enable switch (normally open, to GND) | D9 | 8 | Hard motor cutoff | Hard motor cutoff |
 
 - Common ground: Pi, ESP32 and every ESC signal ground. 3.3 V I2C pull-ups.
 - D9 open is a hard motor cutoff and disarm, applied on the first raw open
   sample (no debounce on the cut). It is not a battery disconnect: keep a
   separate battery-level kill.
-- PWM: 50 Hz, 14-bit LEDC, 1000 to 1250 us (25% cap, `PWM_MAX_US` in `dtr_config.h`).
+- **3D vs 1D ESC PWM (`DTR_ESC_3D_MODE` in `dtr_config.h`):**
+  - `DTR_ESC_3D_MODE=1` (default, reversible 3D ESCs): 50 Hz, 14-bit LEDC,
+    neutral/idle at **1500 us**, capped to `1500 +/- 150 us` (`1350..1650 us`,
+    `PWM_3D_HALF_SPAN_US`). Bidirectional channels enforce an 80 ms zero-cross
+    dwell at 1500 us, 40 ms reversal stagger across channels, sensorless
+    min-spin deadband floor, and curved-prop reverse scaling.
+  - `DTR_ESC_3D_MODE=0` (standard 1D forward-only ESCs): 50 Hz, 14-bit LEDC,
+    idle at **1000 us**, capped to `1000..1250 us` (`PWM_MAX_US`). Negative
+    commands clamp safely to 0 (no reverse spin).
+- **Manual capture/score fan control (console + E1):** while deadman (`Space`)
+  is held in `MANUAL`, hold `Z` (`E1_FAN_SUCTION = 0x40`) for front-fan
+  suction or `X` (`E1_FAN_BLOW = 0x80`) for reverse blow/eject. Both flags
+  cannot be set together and are gated on `DEADMAN + MANUAL`.
+- **Optional Elegoo HC-SR04 ultrasonic sensor (on Raspberry Pi, opt-in):**
+  - HC-SR04 `VCC` -> Pi 5 V (pin 2 or 4), `GND` -> Pi GND (pin 6 or 9).
+  - HC-SR04 `Trig` -> Pi GPIO23 (pin 16, direct 3.3 V logic output).
+  - HC-SR04 `Echo` (**5 V output — DO NOT wire directly to Pi GPIO!**) ->
+    voltage divider `1 kOhm` series from Echo to Pi GPIO24 (pin 18) and
+    `2 kOhm` from Pi GPIO24 to GND (yields ~3.33 V max at GPIO24).
+  - Enable in `pi_flight_lab.py` with `--ultrasonic-trig 23 --ultrasonic-echo 24 --ultrasonic-capture-cm 18`
+    (requires `pigpiod`; fails closed with `sonar_held=False` if unavailable).
 
 ## Flashing (Arduino IDE)
 
@@ -109,15 +129,18 @@ moment can corrupt or fail the read.
    console (`esp_status.mode = pause`). Do the clock-stretching bench check
    above here, before going further.
 3. Close D9 (`enable=1`). Resume, hold ARM 2 s, check `armed=1`.
-4. Drive each axis and confirm the `m=` values: up gives left and right, yaw right
-   gives left > right, forward gives the forward motor. Release and check that all
-   four ramp to 0.
+4. Drive each axis and confirm the signed `m=` values (`m[0]=lift, m[1]=yaw, m[2]=fwd, m[3]=capture`):
+   - `R`/`F` (up/down) drives `m[0]` positive/negative (or 0 for down in 1D mode);
+   - `Q`/`E` (yaw left/right) drives `m[1]` negative/positive;
+   - `W`/`S` (forward/back) drives `m[2]` positive/negative;
+   - `Z`/`X` (capture suction/blow) drives `m[3]` positive/negative (with small `m[2]` counter-thrust feedforward).
+   Release and check that all four ramp smoothly to `0`.
 5. Check each cut: open D9, Pause, E-stop, kill pi-link (failsafe in about 250 ms),
    restart pi-link (`cycle=1`, then open and close D9).
 6. AUTO in dry run: point the camera at a target, request AUTO and watch
-   `owner=vision` and the yaw sign. Take over with any manual key.
+   `owner=vision`, `airframe=4fan`, and the yaw sign. Take over with any manual key.
 7. Reflash with `DTR_BENCH_DRY_RUN 0`, props off and ESC batteries on. Repeat steps
-   3 to 5 and confirm the ESCs arm at 1000 us.
+   3 to 5 and confirm the ESCs arm cleanly at `1500 us` (3D build) or `1000 us` (1D build).
 
 ## Flight progression
 

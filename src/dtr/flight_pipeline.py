@@ -7,9 +7,11 @@ from .flight import Mission
 
 
 class FlightPipeline:
-    def __init__(self, worker, tracker, mission, telemetry=None):
+    def __init__(self, worker, tracker, mission, telemetry=None, ultrasonic=None, capture_gate=None):
         self.worker, self.tracker, self.mission = worker, tracker, mission
         self.telemetry = telemetry
+        self.ultrasonic = ultrasonic
+        self.capture_gate = capture_gate
         self.phase_since = float('-inf')
 
     def configure(self, phase, goal_color, now):
@@ -22,6 +24,23 @@ class FlightPipeline:
             mission.captured()
         self.mission = mission
         self.tracker.clear()
+        if self.capture_gate is not None:
+            self.capture_gate.reset()
+        self.phase_since = now
+
+    def trigger_mission_event(self, event, now):
+        """Apply an explicit capture/score transition (operator button or sensor)."""
+        if event == 'captured':
+            self.mission.captured()
+        elif event == 'scored':
+            self.mission.scored()
+        elif event == 'capture_failed':
+            self.mission.capture_failed()
+        else:
+            raise ValueError('Choose captured, scored, or capture_failed')
+        self.tracker.clear()
+        if self.capture_gate is not None:
+            self.capture_gate.reset()
         self.phase_since = now
 
     def step(self, rgb, now):
@@ -34,6 +53,21 @@ class FlightPipeline:
                        center_h=t.center_h, confirmed=float(t.confirmed), seen=float(t.seen), misses=t.misses)
                   for t in self.tracker.tracks]
         phase = self.mission.phase
+        ultrasonic_reading = self.ultrasonic.snapshot(now) if self.ultrasonic is not None else None
+        ultrasonic_triggered = False
+        if self.capture_gate is not None and ultrasonic_reading is not None:
+            balloon_visible = any(
+                t.misses == 0 and t.label in ('green_balloon', 'purple_balloon')
+                for t in self.tracker.tracks
+            )
+            if self.capture_gate.update(phase, balloon_visible, ultrasonic_reading, now):
+                self.mission.captured()
+                self.tracker.clear()
+                self.capture_gate.reset()
+                self.phase_since = now
+                ultrasonic_triggered = True
+                phase = self.mission.phase
+                tracks = []
         message = self.mission.step(self.tracker.tracks, now)
         if self.mission.phase != phase:
             self.tracker.clear()
@@ -42,6 +76,10 @@ class FlightPipeline:
         row = dict(message=message, tracks=tracks, search_result=result,
                    submitted=submitted, phase_before=phase,
                    selected_track_id=getattr(self.mission, 'selected_track_id', None))
+        if ultrasonic_reading is not None:
+            row['ultrasonic'] = ultrasonic_reading.to_dict()
+            if ultrasonic_triggered:
+                row['ultrasonic_capture_triggered'] = True
         if self.telemetry is not None:
             row['flight_telemetry'] = self.telemetry.observe(row, now)
         return row

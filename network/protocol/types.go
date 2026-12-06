@@ -75,6 +75,7 @@ type ManualPayload struct {
 	Yaw     float64 `json:"yaw"`
 	Hold    bool    `json:"hold"`
 	ArmHold bool    `json:"arm_hold,omitempty"`
+	Fan     string  `json:"fan,omitempty"`
 }
 type MissionPayload struct {
 	Epoch uint64 `json:"epoch,omitempty"`

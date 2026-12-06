@@ -376,3 +376,32 @@ test('Autonomous badge waits for the ESP32 to confirm', async () => {
  assert.equal(e.get('mode-hint').textContent, 'Autonomous in control. Press Space or Take Over to fly manually.');
  assert.equal(e.get('mode-badge').textContent, 'Autonomous'); assert.equal(e.get('mode-auto').attributes['aria-pressed'], 'true');
 });
+
+test('Z/X capture fan suction and blow require deadman, clear on release, and mission buttons post events', async () => {
+ const d = await dashboard({esp: {fan_active: true}}); await d.poll(); d.enable();
+ // Telemetry shows Capture fan active row.
+ const rows = d.get('telemetry-flight').children.map(r => r.children.map(c => c.textContent));
+ assert.ok(rows.some(([k, v]) => k === 'Capture fan active' && v === 'Active'));
+ // Without deadman, Z does nothing.
+ d.key('keydown', 'z'); await flush();
+ assert.equal(d.payloads().length, 0);
+ // Hold deadman -> neutral arm_hold, then Z -> suction, then X -> blow, then release deadman -> hold:false.
+ d.key('keydown', ' '); await flush();
+ d.key('keydown', 'z'); await flush();
+ assert.deepEqual(d.payloads().at(-1), {forward: 0, right: 0, up: 0, yaw: 0, fan: 'suction', hold: true});
+ assert.ok(d.get('fan-suction').classList.contains('active'));
+ assert.match(d.get('pad-center').textContent, /Fan SUCTION/);
+ d.key('keydown', 'x'); await flush();
+ assert.deepEqual(d.payloads().at(-1), {forward: 0, right: 0, up: 0, yaw: 0, fan: 'blow', hold: true});
+ assert.ok(d.get('fan-blow').classList.contains('active'));
+ assert.equal(d.get('fan-suction').classList.contains('active'), false);
+ d.key('keyup', 'z'); await flush(); // releasing stale Z does not cancel X blow
+ assert.equal(d.get('fan-blow').classList.contains('active'), true);
+ d.key('keyup', ' '); await flush();
+ assert.equal(d.payloads().at(-1).hold, false);
+ assert.equal(d.get('fan-blow').classList.contains('active'), false);
+ // Mission buttons forward captured / scored events.
+ d.get('mission-captured').onclick(); await flush();
+ d.get('mission-scored').onclick(); await flush();
+ assert.deepEqual(d.posts('/api/captures/mission-event').map(d.body), [{event: 'captured'}, {event: 'scored'}]);
+});

@@ -44,6 +44,10 @@ button{min-height:44px;min-width:44px}
 .pad[data-mode=auto] .motion{opacity:.35}
 .pad[data-mode=auto] .padcenter{color:#7a3900;font-weight:700}
 .padcenter{padding:4px;overflow-wrap:anywhere}
+.fanrow{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:0 0 14px}
+.fanbtn{font-size:15px;text-align:left;padding:10px 14px;touch-action:none;user-select:none;-webkit-user-select:none}
+.fanbtn small{display:block;font-size:12px;font-weight:400;margin-top:2px}
+.fanbtn.active{background:var(--blue);color:#fff;border-color:var(--blue)}
 .disarm{border-color:#b72d3d;color:#952334}
 .telemetry h3{margin:18px 0 4px;font-size:14px;text-transform:uppercase;letter-spacing:.5px;color:#4a607b}
 @media(max-width:1100px){.pad{grid-template-columns:repeat(3,80px)}}

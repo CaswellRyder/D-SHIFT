@@ -51,6 +51,11 @@ func TestMotorV2Validation(t *testing.T) {
 		{Mode: ESPPause},
 		{Session: 1, Mode: ESPFailsafe},
 		{Session: 1, Mode: ESPManual, Flags: 0x80},
+		{Session: 1, Mode: ESPManual, Flags: E1FanSuction},
+		{Session: 1, Mode: ESPManual, Flags: E1Deadman | E1FanSuction | E1FanBlow},
+		{Session: 1, Mode: ESPPause, Flags: E1Deadman | E1FanSuction},
+		{Session: 1, Mode: ESPManual, Flags: E1Deadman | E1ArmHold | E1FanSuction},
+		{Session: 1, Mode: ESPManual, Flags: E1Deadman | E1DisarmRequest | E1FanBlow},
 		{Session: 1, Mode: ESPManual, Flags: E1ResetEstop},
 		{Session: 1, Mode: ESPAuto, Flags: E1SessionSync},
 		{Session: 1, Mode: ESPManual, Flags: E1ArmHold},
@@ -62,6 +67,12 @@ func TestMotorV2Validation(t *testing.T) {
 	} {
 		if _, err := EncodeE1(bad); err == nil {
 			t.Errorf("accepted invalid E1 %+v", bad)
+		}
+	}
+	for _, flag := range []uint8{E1FanSuction, E1FanBlow} {
+		frame, err := EncodeE1(E1{Session: 1, Mode: ESPManual, Flags: E1Deadman | E1ManualAxesValid | flag, TTL10MS: 10})
+		if err != nil || frame[13]&E1FanMask != flag {
+			t.Errorf("rejected valid manual fan E1 flag %#x: frame=%x err=%v", flag, frame, err)
 		}
 	}
 	for _, flags := range []uint8{E2EndOfScript, E2YawValid, E2ElevValid, E2TravelValid, E2SearchLeft | E2SearchRight} {
@@ -758,5 +769,56 @@ func TestMotorControllerPausePausesServer(t *testing.T) {
 	s.Advance(5)
 	if s.paused || d.rejectE1 != 0 || d.mode != ESPManual {
 		t.Fatalf("Resume did not clear the controller PAUSE: paused=%v reject=%d mode=%d", s.paused, d.rejectE1, d.mode)
+	}
+}
+
+func TestMotorV2ManualFanRoundTrip(t *testing.T) {
+	s := NewServer(&recording{ok: true}, nil)
+	d := newMotorDevice(false)
+	link, err := newMotorLink(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer link.Close()
+	s.Motor = link
+	id := activate(t, s, 0)
+	cycle := func(now uint64) [FrameSize]byte {
+		t.Helper()
+		s.Advance(now)
+		d.now = s.start.Add(time.Duration(now) * time.Millisecond)
+		link.cycle(d.now)
+		return <-d.writes
+	}
+	cycle(0)
+	s.Handle(packet(protocol.Safety, id, 1, 10, protocol.SafetyPayload{Action: "resume", Epoch: s.epoch}), addr, 10)
+	cycle(10)
+
+	out := s.Handle(packet(protocol.Manual, id, 1, 20, protocol.ManualPayload{Epoch: s.epoch, Hold: true, Fan: "suction"}), addr, 20)
+	var r protocol.Receipt
+	if out == nil || protocol.DecodeJSON(out.Payload, &r) != nil || r.Status != protocol.StatusQueued {
+		t.Fatalf("suction receipt failed: %+v", r)
+	}
+	e1 := cycle(20)
+	if e1[13]&(E1Deadman|E1ManualAxesValid|E1FanMask) != E1Deadman|E1ManualAxesValid|E1FanSuction {
+		t.Fatalf("expected E1FanSuction, got flags=%#x", e1[13])
+	}
+
+	s.Handle(packet(protocol.Manual, id, 2, 40, protocol.ManualPayload{Epoch: s.epoch, Hold: true, Fan: "blow"}), addr, 40)
+	e1 = cycle(40)
+	if e1[13]&(E1Deadman|E1ManualAxesValid|E1FanMask) != E1Deadman|E1ManualAxesValid|E1FanBlow {
+		t.Fatalf("expected E1FanBlow, got flags=%#x", e1[13])
+	}
+
+	// Invalid fan mode is silently dropped at protocol validation.
+	out = s.Handle(packet(protocol.Manual, id, 3, 60, protocol.ManualPayload{Epoch: s.epoch, Hold: true, Fan: "turbo"}), addr, 60)
+	if out != nil {
+		t.Fatalf("expected silent drop for bogus fan mode, got %+v", out)
+	}
+
+	// Releasing deadman clears fan flags.
+	s.Handle(packet(protocol.Manual, id, 4, 80, protocol.ManualPayload{Epoch: s.epoch, Hold: false}), addr, 80)
+	e1 = cycle(80)
+	if e1[13]&E1FanMask != 0 {
+		t.Fatalf("expected fan flags cleared on release, got flags=%#x", e1[13])
 	}
 }

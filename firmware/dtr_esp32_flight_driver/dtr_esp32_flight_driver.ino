@@ -149,18 +149,19 @@ static const char* ownerName(dtr::Owner o) {
 
 static void reportStatus(uint32_t now) {
   const dtr::MotorOutputs o = arbiter.outputs();
-  char line[280];
+  char line[320];
   snprintf(line, sizeof(line),
            "DTR mode=%s owner=%s armed=%d stop=%d pause=%d estop=%d failsafe=%d enable=%d ready=%d "
-           "cycle=%d arm_ms=%lu manual=%d vision=%d session=%08lx epoch=%lu m=%u,%u,%u,%u hal=%s hwf=%d rxf=%lu",
+           "cycle=%d arm_ms=%lu manual=%d vision=%d session=%08lx epoch=%lu m=%d,%d,%d,%d airframe=%s esc=%s hal=%s hwf=%d rxf=%lu",
            modeName(arbiter.actual_mode(now)), ownerName(arbiter.owner(now)), arbiter.armed() ? 1 : 0,
            arbiter.stopping() ? 1 : 0, arbiter.pause_latched() ? 1 : 0, arbiter.estop_latched() ? 1 : 0,
            arbiter.failsafe_active(now) ? 1 : 0, physicalEnable ? 1 : 0, outputsReady ? 1 : 0,
            arbiter.needs_switch_cycle() ? 1 : 0, static_cast<unsigned long>(arbiter.arm_hold_ms(now)),
            arbiter.manual_fresh(now) ? 1 : 0, arbiter.vision_fresh(now) ? 1 : 0,
            static_cast<unsigned long>(arbiter.session()), static_cast<unsigned long>(arbiter.control_epoch()),
-           static_cast<unsigned>(o.m[0]), static_cast<unsigned>(o.m[1]), static_cast<unsigned>(o.m[2]),
-           static_cast<unsigned>(o.m[3]), hal.name(), hal.hwFault() ? 1 : 0,
+           static_cast<int>(o.m[0]), static_cast<int>(o.m[1]), static_cast<int>(o.m[2]),
+           static_cast<int>(o.m[3]), DTR_AIRFRAME_4FAN ? "4fan" : "legacy",
+           DTR_ESC_3D_MODE ? "3d" : "1d", hal.name(), hal.hwFault() ? 1 : 0,
            static_cast<unsigned long>(arbiter.rx_faults()));
   say(line);
 }
@@ -228,9 +229,15 @@ void setup() {
     say("I2C init failed; arming inhibited");
   }
 #if DTR_BENCH_DRY_RUN
-  say("DTR flight driver DRY RUN: no PWM attached. Boots PAUSED + disarmed.");
+  say(DTR_AIRFRAME_4FAN
+          ? (DTR_ESC_3D_MODE ? "DTR flight driver DRY RUN (4fan, 3D ESC): no PWM attached. Boots PAUSED + disarmed."
+                             : "DTR flight driver DRY RUN (4fan, 1D ESC): no PWM attached. Boots PAUSED + disarmed.")
+          : "DTR flight driver DRY RUN: no PWM attached. Boots PAUSED + disarmed.");
 #else
-  say("DTR flight driver: boots PAUSED + disarmed. Close D9, resume, hold neutral ARM 2 s.");
+  say(DTR_AIRFRAME_4FAN
+          ? (DTR_ESC_3D_MODE ? "DTR flight driver (4fan, 3D ESC 1500us neutral): boots PAUSED + disarmed."
+                             : "DTR flight driver (4fan, 1D ESC 1000us idle): boots PAUSED + disarmed.")
+          : "DTR flight driver: boots PAUSED + disarmed. Close D9, resume, hold neutral ARM 2 s.");
 #endif
 }
 

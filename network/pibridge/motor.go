@@ -26,6 +26,7 @@ type motorIntent struct {
 	mode                                uint8
 	hold, armHold, guidance             bool
 	axes                                [4]float64
+	fan                                 string
 	manualDeadline, controlDeadline     time.Time
 	estopEpoch, resetEpoch, disarmEpoch uint64
 }
@@ -89,7 +90,7 @@ func (l *MotorLink) Update(intent motorIntent) {
 	}
 	l.mu.Unlock()
 	if intent.mode != old.mode || intent.epoch != old.epoch || (old.hold && !intent.hold) ||
-		intent.estopEpoch != old.estopEpoch || intent.disarmEpoch != old.disarmEpoch {
+		intent.fan != old.fan || intent.estopEpoch != old.estopEpoch || intent.disarmEpoch != old.disarmEpoch {
 		select {
 		case l.wake <- struct{}{}:
 		default:
@@ -190,6 +191,10 @@ func (l *MotorLink) cycle(now time.Time) {
 			e.Flags = E1Deadman | E1ManualAxesValid
 			if intent.armHold {
 				e.Flags |= E1ArmHold
+			} else if intent.fan == "suction" {
+				e.Flags |= E1FanSuction
+			} else if intent.fan == "blow" {
+				e.Flags |= E1FanBlow
 			}
 			for i, axis := range intent.axes {
 				e.Axes[i] = int16(math.Round(axis * 1000))

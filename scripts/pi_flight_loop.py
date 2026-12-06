@@ -29,16 +29,31 @@ SENSOR = (1296, 972)  # 2x2 binned, full field of view.
 
 
 class Camera:
-    def __init__(self, fps):
-        from libcamera import Transform
+    def __init__(self, fps, exposure_ev=None, awb_mode=None):
+        from libcamera import Transform, controls as libcamera_controls
         from picamera2 import Picamera2
+
+        cam_controls = {"FrameRate": fps}
+        if exposure_ev is not None:
+            cam_controls["ExposureValue"] = float(exposure_ev)
+        if awb_mode is not None:
+            mode_map = {
+                "auto": libcamera_controls.AwbModeEnum.Auto,
+                "indoor": libcamera_controls.AwbModeEnum.Indoor,
+                "fluorescent": libcamera_controls.AwbModeEnum.Fluorescent,
+                "tungsten": libcamera_controls.AwbModeEnum.Tungsten,
+                "daylight": libcamera_controls.AwbModeEnum.Daylight,
+            }
+            if awb_mode not in mode_map:
+                raise ValueError(f"Unsupported awb_mode {awb_mode!r}")
+            cam_controls["AwbMode"] = mode_map[awb_mode]
 
         self.camera = Picamera2()
         try:
             self.camera.configure(self.camera.create_video_configuration(
                 main={"size": (320, 240), "format": "RGB888"},
                 sensor={"output_size": SENSOR, "bit_depth": 10},
-                controls={"FrameRate": fps},
+                controls=cam_controls,
                 buffer_count=3,
                 queue=False,
                 transform=Transform(hflip=True, vflip=True),

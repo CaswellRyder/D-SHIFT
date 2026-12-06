@@ -138,25 +138,36 @@ class FlightArbiter {
 
     if (hard_cut() || (!armed_ && !stopping_)) {
       body_ = BodyCmd();
+      conditioner_.reset();
+      motor_outputs_ = MotorOutputs();
       stopping_ = false;
       if (active_mode_ != Mode::AUTO) guidance_.reset();
       return;
     }
     BodyCmd target;
-    float up_rate = kManualSlewPerS;
+    float fwd_rate = kManualFwdSlewPerS;
+    float right_rate = kManualYawSlewPerS;
+    float lift_rate = kManualLiftSlewPerS;
+    float yaw_rate = kManualYawSlewPerS;
     if (armed_ && active_mode_ == Mode::AUTO) {
       target = guidance_.update(e2v_, vision_fresh(now), now);
-      up_rate = kAutoAccelSlewPerS;
+      fwd_rate = kAutoFwdSlewPerS;
+      right_rate = kAutoYawSlewPerS;
+      lift_rate = kAutoLiftSlewPerS;
+      yaw_rate = kAutoYawSlewPerS;
     } else {
       guidance_.reset();
       if (armed_ && manual_fresh(now)) target = manual_cmd_;
     }
-    body_.forward = slew_axis(body_.forward, target.forward, up_rate, kStopSlewPerS, dt);
-    body_.right = slew_axis(body_.right, target.right, up_rate, kStopSlewPerS, dt);
-    body_.up = slew_axis(body_.up, target.up, up_rate, kStopSlewPerS, dt);
-    body_.yaw = slew_axis(body_.yaw, target.yaw, up_rate, kStopSlewPerS, dt);
-    body_.fan_on = armed_ && target.fan_on;
-    if (stopping_ && body_.neutral()) stopping_ = false;
+    body_.forward = slew_axis(body_.forward, target.forward, fwd_rate, kStopSlewPerS, dt);
+    body_.right = slew_axis(body_.right, target.right, right_rate, kStopSlewPerS, dt);
+    body_.up = slew_axis(body_.up, target.up, lift_rate, kStopSlewPerS, dt);
+    body_.yaw = slew_axis(body_.yaw, target.yaw, yaw_rate, kStopSlewPerS, dt);
+    const float target_fan = armed_ ? ((target.fan != 0.0f) ? target.fan : (target.fan_on ? kFanThrottle : 0.0f)) : 0.0f;
+    body_.fan = slew_axis(body_.fan, target_fan, kFanRampUpPerS, kFanRampDownPerS, dt);
+    body_.fan_on = fabsf(body_.fan) > 1e-4f;
+    motor_outputs_ = conditioner_.step(body_, armed_ && !stopping_ && !body_.neutral(), now);
+    if (stopping_ && body_.neutral() && !body_.fan_on && motor_outputs_.zero()) stopping_ = false;
   }
 
   void step(uint32_t now, bool physical_enable, bool outputs_ready) {
@@ -167,7 +178,7 @@ class FlightArbiter {
   // --------------------------------------------------------------- outputs --
   MotorOutputs outputs() const {
     if (hard_cut() || (!armed_ && !stopping_)) return MotorOutputs();
-    return mix(body_);
+    return motor_outputs_;
   }
 
   void encode_status(uint8_t out[kFrameSize], uint32_t now) const {
@@ -185,7 +196,7 @@ class FlightArbiter {
     if (estop_latched_) f |= E3_ESTOP_LATCHED;
     if (manual_fresh(now)) f |= E3_MANUAL_FRESH;
     if (vision_fresh(now)) f |= E3_VISION_FRESH;
-    if (outputs().m[MOTOR_AUX] > 0) f |= E3_FAN_ACTIVE;
+    if (outputs().m[MOTOR_AUX] != 0) f |= E3_FAN_ACTIVE;
     if (physical_) f |= E3_PHYSICAL_ENABLE;
     if (needs_cycle_) f |= E3_NEEDS_SWITCH_CYCLE;
     s.flags = f;
@@ -261,9 +272,16 @@ class FlightArbiter {
     manual_cmd_.right = static_cast<float>(e.right_milli) / 1000.0f;
     manual_cmd_.up = static_cast<float>(e.up_milli) / 1000.0f;
     manual_cmd_.yaw = static_cast<float>(e.yaw_milli) / 1000.0f;
+    if (e.has(E1_FAN_SUCTION)) {
+      manual_cmd_.fan = kFanThrottle;
+      manual_cmd_.fan_on = true;
+    } else if (e.has(E1_FAN_BLOW)) {
+      manual_cmd_.fan = kFanBlowThrottle;
+      manual_cmd_.fan_on = true;
+    }
     manual_valid_ = true;
     manual_rx_ms_ = now;
-    const uint32_t lease = static_cast<uint32_t>(e.ttl_10ms) * 10u;
+    const uint32_t lease = e.ttl_10ms > 0 ? static_cast<uint32_t>(e.ttl_10ms) * 10u : kManualLeaseMaxMs;
     manual_lease_ms_ = lease > kManualLeaseMaxMs ? kManualLeaseMaxMs : lease;
   }
 
@@ -298,6 +316,8 @@ class FlightArbiter {
     stopping_ = false;
     arm_holding_ = false;
     body_ = BodyCmd();
+    conditioner_.reset();
+    motor_outputs_ = MotorOutputs();
     leave_auto();
   }
   // Fast slewed stop: PAUSE, FAILSAFE.
@@ -307,6 +327,7 @@ class FlightArbiter {
     if (armed_) stopping_ = true;
     armed_ = false;
     arm_holding_ = false;
+    body_.fan = 0.0f;
     body_.fan_on = false;
     leave_auto();
   }
@@ -397,6 +418,8 @@ class FlightArbiter {
     if (e.has(E1_DISARM_REQ)) disarm_hard();
     const Mode m = e.mode();
     const bool axes = e.has(E1_MANUAL_AXES_VALID);
+    const bool fan_req = (e.flags & E1_FAN_MASK) != 0;
+    const bool manual_cmd_present = axes || fan_req;
     switch (m) {
       case Mode::ESTOP:
         latch_estop(e.control_epoch);
@@ -428,15 +451,15 @@ class FlightArbiter {
           pause_latched_ = false;
           active_mode_ = Mode::MANUAL;
         }
-        if (axes && e.has(E1_DEADMAN)) {
+        if (manual_cmd_present && e.has(E1_DEADMAN)) {
           set_manual(e, now);
         } else {
           clear_manual();
           if (axes) reject(Reject::DEADMAN);
         }
-        if (m == Mode::MANUAL || axes) {
+        if (m == Mode::MANUAL || manual_cmd_present) {
           leave_auto();  // instant takeover, same tick
-          if (res != AckResult::REJECTED && axes && !armed_) res = AckResult::RECEIVED;
+          if (res != AckResult::REJECTED && manual_cmd_present && !armed_) res = AckResult::RECEIVED;
         } else if (active_mode_ != Mode::AUTO) {
           if (!epoch_newer(e.control_epoch, auto_block_epoch_)) {
             reject(Reject::PILOT_OVERRIDE);
@@ -551,6 +574,8 @@ class FlightArbiter {
   uint32_t manual_rx_ms_ = 0, manual_lease_ms_ = 0;
   AutoGuidance guidance_;
   BodyCmd body_;
+  MotorConditioner conditioner_;
+  MotorOutputs motor_outputs_;
   bool has_tick_ = false;
   uint32_t last_tick_ms_ = 0;
 

@@ -4,7 +4,7 @@ const $=id=>document.getElementById(id);
 let fresh=false,inhibited=true,enabled=false,paused=true,estopped=true,lastState=null,lastStateAt=0,inputGeneration='';
 // Operator mode request not yet confirmed by Pi/ESP32 state ('manual' | 'auto' | null).
 let localRequested=null,localRequestedAt=0,takeoverReady=false;
-let step=STEP_OPTIONS[0],activeStep=STEP_OPTIONS[0],deadmanSource=null;
+let step=STEP_OPTIONS[0],activeStep=STEP_OPTIONS[0],deadmanSource=null,fanHeld=null,fanSource=null;
 const held=new Map(); // motion token -> owning source (pointer id or 'key:<token from e.code>')
 const text=(id,value)=>{$(id).textContent=value;};
 function needsGeneration(path,payload){return (path==='/api/manual'&&payload.hold)||path==='/api/estop/reset'||path==='/api/resume'||(path==='/api/mode'&&payload.mode==='auto');}
@@ -21,18 +21,33 @@ function requestMode(mode){localRequested=mode;localRequestedAt=Date.now();}
 function modeResult(mode){return result=>{const status=result?.receipt?.status;if((status==='REJECTED'||status==='BUSY')&&localRequested===mode){localRequested=null;if(mode==='manual')takeoverReady=false;}renderButtons();};}
 
 function clearActive(){
- held.clear();deadmanSource=null;
+ held.clear();deadmanSource=null;fanHeld=null;fanSource=null;
  document.querySelectorAll('.motion').forEach(b=>b.classList.remove('active'));
  $('deadman').classList.remove('active');
+ $('fan-suction').classList.remove('active');
+ $('fan-blow').classList.remove('active');
 }
 function disable(release=true){const wasActive=enabled||deadmanSource!==null||stream.axes!==null;enabled=false;stream.axes=null;$('enable').checked=false;clearActive();if(release&&wasActive)stream.release();renderButtons();}
 const canFly=()=>enabled&&fresh&&!inhibited&&!view().autoish;
 function sendHold(){
  if(deadmanSource===null)return;
- const axes=axesFor(held.keys(),activeStep),neutral=Object.values(axes).every(v=>v===0);
- stream.hold(neutral?{...axes,arm_hold:true}:axes);stream.tick();
+ const axes=axesFor(held.keys(),activeStep),neutral=Object.values(axes).every(v=>v===0)&&fanHeld===null;
+ const payload=neutral?{...axes,arm_hold:true}:(fanHeld?{...axes,fan:fanHeld}:axes);
+ stream.hold(payload);stream.tick();
  document.querySelectorAll('.motion').forEach(b=>b.classList.toggle('active',held.has(b.dataset.key)));
+ $('fan-suction').classList.toggle('active',fanHeld==='suction');
+ $('fan-blow').classList.toggle('active',fanHeld==='blow');
  renderPad();
+}
+function startFan(mode,source){
+ if(!canFly()||deadmanSource===null||fanHeld===mode)return;
+ fanHeld=mode;fanSource=source;sendHold();
+}
+function stopFan(mode,source){
+ if(fanHeld!==mode||fanSource!==source)return;
+ fanHeld=null;fanSource=null;
+ if(deadmanSource!==null)sendHold();
+ else{$('fan-suction').classList.remove('active');$('fan-blow').classList.remove('active');}
 }
 function startDeadman(source){
  if(!canFly()||deadmanSource!==null)return;
@@ -66,13 +81,15 @@ function renderPad(){
  if(v.autoish){text('pad-center','Press Space or Take Over to fly manually');return;}
  if(deadmanSource===null){text('pad-center',`Hold deadman to fly · ${Math.round(step*100)}% step`);return;}
  const a=axesFor(held.keys(),activeStep),f=x=>`${x>0?'+':''}${Math.round(x*100)}`;
- text('pad-center',`F ${f(a.forward)} · R ${f(a.right)} · U ${f(a.up)} · Yaw ${f(a.yaw)}`);
+ text('pad-center',`F ${f(a.forward)} · R ${f(a.right)} · U ${f(a.up)} · Yaw ${f(a.yaw)}${fanHeld?' · Fan '+fanHeld.toUpperCase():''}`);
 }
 function renderButtons(){
  const v=view(),blocked=!enabled||!fresh||inhibited||v.autoish;
  $('launch').disabled=true;$('enable').disabled=!fresh||inhibited||v.autoish;
  $('deadman').disabled=blocked;
  document.querySelectorAll('.motion').forEach(b=>b.disabled=blocked||deadmanSource===null);
+ $('fan-suction').disabled=blocked||deadmanSource===null;
+ $('fan-blow').disabled=blocked||deadmanSource===null;
  const estop=anyEstop(v);
  $('reset-estop').disabled=!(fresh&&estop);$('resume').disabled=!fresh||!paused||estop;
  $('disarm').disabled=false;$('pause').disabled=false;$('estop').disabled=false;
@@ -97,7 +114,13 @@ document.querySelectorAll('.motion').forEach(b=>{
  b.addEventListener('pointerdown',e=>{e.preventDefault();if(held.has(b.dataset.key))return;b.setPointerCapture(e.pointerId);press(b.dataset.key,e.pointerId);});
  for(const event of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(event,e=>releaseKey(b.dataset.key,e.pointerId));
 });
+for(const [id,mode] of [['fan-suction','suction'],['fan-blow','blow']]){
+ const btn=$(id);btn.disabled=true;
+ btn.addEventListener('pointerdown',e=>{e.preventDefault();btn.setPointerCapture(e.pointerId);startFan(mode,e.pointerId);});
+ for(const event of ['pointerup','pointercancel','lostpointercapture'])btn.addEventListener(event,e=>stopFan(mode,e.pointerId));
+}
 const isSpace=e=>e.code==='Space'||e.key===' ';
+const fanKeyForEvent=e=>e?.code==='KeyZ'?'suction':e?.code==='KeyX'?'blow':null;
 document.addEventListener('keydown',e=>{
  if(e.key==='Escape'){e.preventDefault();pause();return;}
  if(e.ctrlKey||e.altKey||e.metaKey)return;
@@ -110,6 +133,8 @@ document.addEventListener('keydown',e=>{
   if(view().autoish)takeover();else startDeadman('keyboard');
   return;
  }
+ const fmode=fanKeyForEvent(e);
+ if(fmode&&enabled&&!view().autoish){e.preventDefault();if(!e.repeat)startFan(fmode,'key:'+fmode);return;}
  const key=keyForEvent(e);
  if(!key)return;
  if(view().autoish){e.preventDefault();renderPad();return;} // ignored in Auto
@@ -117,6 +142,8 @@ document.addEventListener('keydown',e=>{
 });
 document.addEventListener('keyup',e=>{
  if(isSpace(e)){if(shouldSwallowSpace(e.target))e.preventDefault();stopDeadman('keyboard');return;}
+ const fmode=fanKeyForEvent(e);
+ if(fmode){stopFan(fmode,'key:'+fmode);return;}
  const key=keyForEvent(e); // physical key: Option/Shift variants still release
  if(key)releaseKey(key,'key:'+key);
 });
@@ -161,6 +188,7 @@ function renderTelemetry(s,v){
   ['ESP32 actual mode',esp?display(esp.mode):'Unavailable'],
   ['ESP32 owner',esp?OWNER[esp.owner]||display(esp.owner):'Unavailable'],
   ['ESP32 armed',yesNo(esp?.armed,'Armed','Disarmed')],
+  ['Capture fan active',yesNo(esp?.fan_active,'Active','Off')],
   ['Physical D9 switch',yesNo(esp?.physical_enable,'Closed / Enabled','Open / Disabled')],
   ['Switch cycle needed',yesNo(esp?.needs_switch_cycle,'Yes · cycle D9 switch','No')],
   ['Failsafe',yesNo(esp?.failsafe,'Active','Clear')],
@@ -203,5 +231,7 @@ $('capture-form').onsubmit=e=>{e.preventDefault();const f=new FormData(e.target)
 setInterval(()=>{if(Date.now()-lastStateAt>1000&&fresh){fresh=false;disable();text('connection','Pi link stale; controls disabled. Check DTR-Drone-Bench Wi-Fi.');}stream.tick();},100);setInterval(captures,2000);renderButtons();pollState();captures();
 
 $('lab-config').onsubmit=e=>{e.preventDefault();const f=new FormData(e.target);captureAction('/api/captures/config',{phase:f.get('phase'),goal_color:f.get('goal_color')});};
+$('mission-captured').onclick=()=>captureAction('/api/captures/mission-event',{event:'captured'});
+$('mission-scored').onclick=()=>captureAction('/api/captures/mission-event',{event:'scored'});
 
 const diagnostic=$('capture-form').elements.namedItem('diagnostic');diagnostic.onchange=()=>{const input=$('capture-form').elements.namedItem('distance_m');input.required=!diagnostic.checked;input.disabled=diagnostic.checked;};

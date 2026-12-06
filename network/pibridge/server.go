@@ -54,6 +54,7 @@ type Server struct {
 	last            uint64
 	seq             map[protocol.Kind]uint64
 	manual          protocol.ManualState
+	manualFan       string
 	manualAt        uint64
 	mission         *protocol.MissionState
 	missionDigest   string
@@ -78,6 +79,7 @@ func NewUnpausedBenchServer(r Recorder, source *Source) *Server {
 }
 func (s *Server) neutral(now uint64, reason string) {
 	s.armHold = false
+	s.manualFan = ""
 	if s.manual.Hold {
 		s.Recorder.Manual(Event{Kind: "neutral", TickMS: now, Reason: reason, BenchOnly: true})
 		s.manual.Hold = false
@@ -369,19 +371,26 @@ func (s *Server) Handle(p protocol.Packet, source netip.AddrPort, now uint64) *p
 			return nil
 		}
 		axes := [4]float64{m.Forward, m.Right, m.Up, m.Yaw}
+		if m.Fan != "" && m.Fan != "off" && m.Fan != "suction" && m.Fan != "blow" {
+			return nil
+		}
+		fanActive := m.Fan == "suction" || m.Fan == "blow"
+		if !m.Hold && fanActive {
+			return nil
+		}
 		for _, x := range axes {
 			if math.IsNaN(x) || math.IsInf(x, 0) || x < -1 || x > 1 || (!m.Hold && x != 0) {
 				return nil
 			}
 		}
-		if m.ArmHold && (!m.Hold || axes != [4]float64{}) {
+		if m.ArmHold && (!m.Hold || axes != [4]float64{} || fanActive) {
 			return nil
 		}
 		r := protocol.Receipt{Status: protocol.StatusBusy, Code: "journal", Digest: digest, BenchOnly: true}
 		if s.estop || s.paused || m.Epoch != s.epoch || (s.mode == "auto" && m.ArmHold) {
 			r.Status, r.Code = protocol.StatusRejected, "inhibited"
 		} else {
-			if s.mode == "auto" && m.Hold && axes != [4]float64{} {
+			if s.mode == "auto" && m.Hold && (axes != [4]float64{} || fanActive) {
 				s.neutral(now, "manual_takeover")
 				s.clearAuto()
 				s.epoch++
@@ -390,6 +399,11 @@ func (s *Server) Handle(p protocol.Packet, source netip.AddrPort, now uint64) *p
 				r.Status, r.Code = protocol.StatusQueued, ""
 				s.manual = protocol.ManualState{Received: true, Sequence: p.Sequence, Hold: m.Hold, Axes: &axes}
 				s.manualAt, s.armHold = now, m.ArmHold
+				if fanActive {
+					s.manualFan = m.Fan
+				} else {
+					s.manualFan = ""
+				}
 			} else if !m.Hold {
 				s.neutral(now, "manual_release")
 			}
@@ -491,7 +505,7 @@ func (s *Server) updateMotor(now uint64) {
 		} else {
 			i.mode = ESPManual
 			if s.manual.Hold && s.manual.Axes != nil && s.Recorder.Healthy() && now-s.manualAt < protocol.ManualTimeoutMS {
-				i.hold, i.armHold, i.axes = true, s.armHold, *s.manual.Axes
+				i.hold, i.armHold, i.axes, i.fan = true, s.armHold, *s.manual.Axes, s.manualFan
 				i.manualDeadline = s.start.Add(time.Duration(s.manualAt+protocol.ManualTimeoutMS) * time.Millisecond)
 			}
 		}

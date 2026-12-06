@@ -32,6 +32,7 @@ from dtr.target_vector import VectorCreator
 from dtr.flight_telemetry import add_mapping_arguments, mapping_from_args, mapping_identity_paths
 from dtr.runtime import resolve_tflite_threads
 from dtr.search_worker import DEFAULT_BALLOON_LIMIT, ModelSearch, SearchWorker
+from dtr.ultrasonic import CaptureProximityGate, PigpioHCSR04
 
 try:
     from scripts.pi_flight_loop import Camera, Replay
@@ -63,7 +64,7 @@ class Lab:
         self.active_transfers = 0
         self.running, self.ready, self.error = True, False, None
         self.phase, self.goal_color = 'balloon', pipeline.mission.goal_color
-        self.pending_config, self.frame = None, None
+        self.pending_config, self.pending_mission_event, self.frame = None, None, None
         self.flight_telemetry = None
         self.last_row, self.last_frame_time = None, None
         self.rehearsal = Rehearsal(self._record_rehearsal_event)
@@ -95,6 +96,16 @@ class Lab:
                 raise RuntimeError('Wait for pending rehearsal events to reach the next frame')
             self.pending_config = (phase, colour)
             self.ready = False
+
+    def mission_event(self, payload):
+        event = payload.get('event')
+        if event not in ('captured', 'scored', 'capture_failed'):
+            raise ValueError('Choose captured, scored, or capture_failed')
+        with self.lock:
+            if self.capture.state in BUSY:
+                raise RuntimeError('Wait until the current take is saved')
+            self.pending_mission_event = event
+            return dict(ok=True, event=event)
 
     def start_capture(self, payload):
         with self.lock:
@@ -232,6 +243,10 @@ class Lab:
                         self.pending_config = None
                         self.times.clear()
                         self.refresh.clear()
+                    if self.pending_mission_event is not None:
+                        self.pipeline.trigger_mission_event(self.pending_mission_event, time.monotonic())
+                        self.phase = 'goal' if self.pipeline.mission.search_phase == 'goal' else 'balloon'
+                        self.pending_mission_event = None
                 rgb, now = self.source.read()
                 if not self.running:
                     break
@@ -461,6 +476,8 @@ def make_handler(lab, port):
                 if self.path == '/api/config':
                     lab.configure(payload)
                     return self.reply(200, dict(ok=True))
+                if self.path == '/api/mission-event':
+                    return self.reply(200, lab.mission_event(payload))
                 if self.path == '/api/capture':
                     return self.reply(202, lab.start_capture(payload))
                 if self.path == '/api/rehearsal':
@@ -518,6 +535,18 @@ def build_parser():
                         help='TFLite interpreter threads, 1..8 (default: DTR_TFLITE_THREADS or 1)')
     parser.add_argument('--cv-threads', type=int, default=None,
                         help='OpenCV threads, 1..8 (default: DTR_CV_THREADS or OpenCV default)')
+    parser.add_argument('--triangle-point-up', action='store_true',
+                        help='Use point-up for target elevation when triangle orientation is unknown')
+    parser.add_argument('--exposure-ev', type=float, default=None,
+                        help='Optional Picamera2 ExposureValue trim (e.g. +0.7 for dim venues)')
+    parser.add_argument('--awb-mode', choices=('auto', 'indoor', 'fluorescent', 'tungsten', 'daylight'),
+                        default=None, help='Optional Picamera2 AWB mode')
+    parser.add_argument('--ultrasonic-trig', type=int, default=None,
+                        help='Optional Elegoo HC-SR04 BCM TRIG GPIO pin (requires pigpiod)')
+    parser.add_argument('--ultrasonic-echo', type=int, default=None,
+                        help='Optional Elegoo HC-SR04 BCM ECHO GPIO pin (via 5V->3.3V divider)')
+    parser.add_argument('--ultrasonic-capture-cm', type=float, default=25.0,
+                        help='Close-range capture confirmation threshold in cm (default 25.0)')
     add_mapping_arguments(parser)
     return parser
 
@@ -570,16 +599,25 @@ def main():
     worker = SearchWorker(ModelSearch(args.balloon_model, args.goal_model, args.balloon_limit,
                                       num_threads=args.tflite_threads, cv_threads=args.cv_threads),
                           niceness=args.search_niceness)
-    lab, thread, server, source = None, None, None, None
+    lab, thread, server, source, ultrasonic = None, None, None, None, None
     try:
         worker.start()
         worker.wait_ready()
-        source = Replay(args.replay, 20) if args.replay else Camera(20)
+        source = (Replay(args.replay, 20) if args.replay
+                  else Camera(20, exposure_ev=args.exposure_ev, awb_mode=args.awb_mode))
         sizes = load_target_sizes(args.target_sizes)
-        # Connor's vector uses the same lens (and any checkerboard calibration) as telemetry.
+        capture_gate = None
+        if args.ultrasonic_trig is not None and args.ultrasonic_echo is not None:
+            ultrasonic = PigpioHCSR04(args.ultrasonic_trig, args.ultrasonic_echo)
+            if ultrasonic.start():
+                capture_gate = CaptureProximityGate(threshold_cm=args.ultrasonic_capture_cm)
+        # Connor's vector uses the same lens and calibrated body mount as telemetry.
         mission = Mission('orange', target_sizes=sizes,
-                          vector=VectorCreator(telemetry.lens, sizes))
-        lab = Lab(source, FlightPipeline(worker, ColorTracker(), mission, telemetry=telemetry),
+                          vector=VectorCreator(telemetry.lens, sizes,
+                                               triangle_point_down=not args.triangle_point_up,
+                                               mount=telemetry.geometry.mount))
+        lab = Lab(source, FlightPipeline(worker, ColorTracker(), mission, telemetry=telemetry,
+                                         ultrasonic=ultrasonic, capture_gate=capture_gate),
                   args.output, identities, capture_mode=args.capture_mode)
         server = LabHTTPServer(('127.0.0.1', args.port), make_handler(lab, args.port))
         server.lab = lab
@@ -604,6 +642,8 @@ def main():
             if source and lab is None:
                 source.close()
             worker.close()
+        if ultrasonic is not None:
+            ultrasonic.close()
 
 
 if __name__ == '__main__':

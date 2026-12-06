@@ -31,7 +31,11 @@ const (
 	E1SessionSync
 	E1ArmHold
 	E1DisarmRequest
+	E1FanSuction
+	E1FanBlow
 )
+
+const E1FanMask = E1FanSuction | E1FanBlow
 
 const (
 	E2YawValid uint8 = 1 << iota
@@ -137,9 +141,12 @@ func i2cHeader(magic byte, session uint32, seq uint16) [FrameSize]byte {
 
 func EncodeE1(e E1) ([FrameSize]byte, error) {
 	var empty [FrameSize]byte
-	const known = E1Deadman | E1ManualAxesValid | E1ResetEstop | E1SessionSync | E1ArmHold | E1DisarmRequest
+	const known = E1Deadman | E1ManualAxesValid | E1ResetEstop | E1SessionSync | E1ArmHold | E1DisarmRequest | E1FanSuction | E1FanBlow
 	valid := e.Flags&E1ManualAxesValid != 0
+	fanFlags := e.Flags & E1FanMask
 	if e.Session == 0 || e.Mode > ESPAuto || e.Flags & ^known != 0 ||
+		fanFlags == E1FanMask ||
+		(fanFlags != 0 && (e.Flags&E1Deadman == 0 || e.Mode != ESPManual || e.Flags&E1ArmHold != 0 || e.Flags&E1DisarmRequest != 0)) ||
 		(e.Flags&E1ResetEstop != 0 && e.Mode != ESPPause) ||
 		(e.Flags&E1SessionSync != 0 && e.Mode > ESPPause) ||
 		(valid && (e.TTL10MS == 0 || e.TTL10MS > 30)) ||
