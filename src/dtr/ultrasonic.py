@@ -130,9 +130,11 @@ class UltrasonicFilter:
 class CaptureProximityGate:
     """Fuses camera capture phase + recent balloon sighting with ultrasonic range.
 
-    Prevents stray walls or balsa-arm reflections from falsely triggering
-    captured(): requires the mission to be in `capture` phase, a balloon seen
-    recently, and `required_hits` consecutive fresh range readings <= threshold.
+    Prevents stray walls, stale medians, or single-echo dropouts from falsely
+    triggering captured(): requires the mission to be in `capture` phase, a
+    balloon seen recently, and `required_hits` distinct consecutive fresh range
+    echoes <= threshold (each advancing `reading.samples` with no intervening
+    timeout).
     """
 
     def __init__(self, threshold_cm: float = 25.0, min_cm: float = 3.0,
@@ -145,23 +147,52 @@ class CaptureProximityGate:
         self.max_balloon_absence_s = float(max_balloon_absence_s)
         self._hits = 0
         self._last_balloon_seen: float | None = None
+        self._last_samples: int | None = None
+        self._last_timeouts: int | None = None
+        self._min_samples_after_reset: int = 0
 
-    def reset(self) -> None:
+    def reset(self, last_samples: int | None = None) -> None:
         self._hits = 0
         self._last_balloon_seen = None
+        if last_samples is not None:
+            val = max(0, int(last_samples))
+            self._min_samples_after_reset = val
+            self._last_samples = val
 
     def update(self, phase: str, balloon_visible: bool, reading: RangeReading | None, now: float) -> bool:
         if balloon_visible:
             self._last_balloon_seen = float(now)
         if phase != "capture":
             self._hits = 0
+            if reading is not None:
+                self._last_samples = reading.samples
+                self._last_timeouts = reading.timeouts
             return False
         if (reading is None or not reading.fresh or reading.range_cm is None
                 or self._last_balloon_seen is None
                 or now - self._last_balloon_seen > self.max_balloon_absence_s):
             self._hits = 0
+            if reading is not None:
+                self._last_samples = reading.samples
+                self._last_timeouts = reading.timeouts
             return False
-        if self.min_cm <= reading.range_cm <= self.threshold_cm:
+        if reading.samples <= self._min_samples_after_reset:
+            self._hits = 0
+            self._last_samples = reading.samples
+            self._last_timeouts = reading.timeouts
+            return False
+        if self._last_samples is not None and reading.samples <= self._last_samples:
+            if self._last_timeouts is not None and reading.timeouts > self._last_timeouts:
+                self._hits = 0
+                self._last_timeouts = reading.timeouts
+            return False
+        prev_timeouts = self._last_timeouts
+        self._last_samples = reading.samples
+        self._last_timeouts = reading.timeouts
+        if prev_timeouts is not None and reading.timeouts > prev_timeouts:
+            self._hits = 0
+        raw_ok = reading.raw_cm is None or (self.min_cm <= reading.raw_cm <= self.threshold_cm)
+        if self.min_cm <= reading.range_cm <= self.threshold_cm and raw_ok:
             self._hits += 1
         else:
             self._hits = 0
