@@ -159,8 +159,9 @@ class Lab:
             state['capture']['result'] = {k: result.get(k) for k in
                 ('id', 'bytes', 'sha256', 'frames', 'created_at', 'source',
                  'complete', 'export_complete', 'capture_error') if k in result}
-        return {k: state[k] for k in ("source", "ready", "error", "frame_age_ms", "phase",
-                "goal_color", "metrics", "flight_telemetry", "capture", "bundle")}
+        return {k: state[k] for k in ("source", "ready", "error", "frame_age_ms",
+                "acquisition_age_ms", "phase", "goal_color", "metrics", "flight_telemetry",
+                "capture", "bundle")}
 
     def raw_captures(self):
         result = []
@@ -199,6 +200,8 @@ class Lab:
                         flight_telemetry=self.flight_telemetry if not stale else None,
                         frame=None if not watch or self.capture.state in BUSY else self.frame,
                         frame_age_ms=(now - self.last_frame_at) * 1000 if self.last_frame_at else None,
+                        acquisition_age_ms=((now - self.last_frame_time) * 1000
+                                            if self.last_frame_time is not None else None),
                         metrics=dict(fps=fps, max_gap_ms=float(gaps.max() * 1000) if len(gaps) else None,
                                      search_refresh_ms=float(refresh.mean() * 1000) if len(refresh) else None,
                                      search_count=self.search_count,
