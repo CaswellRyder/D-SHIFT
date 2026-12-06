@@ -172,11 +172,27 @@ def target_evidence(coords, packet, message, phase):
     return (None, label, None) if intent == "AVOID" else (label, None, None)
 
 
+def camera_errors(sample):
+    frame_age = sample.get("frame_age_ms")
+    errors = []
+    if sample.get("source") != "camera" or sample.get("ready") is not True:
+        errors.append("camera_source_or_readiness")
+    if sample.get("error", MISSING) is not None:
+        errors.append("camera_error_missing_or_reported")
+    if not age_valid(frame_age, FRAME_AGE_LIMIT_MS):
+        errors.append("frame_stale_or_invalid_age")
+    if not age_valid(sample.get("acquisition_age_ms"), ACQUISITION_AGE_LIMIT_MS):
+        errors.append("acquisition_stale_or_invalid_age")
+    return errors
+
+
 class Assessment:
     def __init__(self, condition):
         self.condition = condition
         self.goal_color = condition["goal_color"]
         self.previous_frame = None
+        self.baseline_frame_time = None
+        self.unexpected_lost_reports = Counter()
         self.last_counters = {}
         self.counter_changes = {key: Counter() for key in COUNTERS}
         self.results = Counter()
@@ -196,16 +212,7 @@ class Assessment:
         phase = self.condition["phase"]
         color, draft_color = sample.get("goal_color"), packet.get("target_goal_color")
         seq, frame_time = packet.get("seq"), packet.get("frame_time_s")
-        frame_age = sample.get("frame_age_ms")
-        errors = []
-        if sample.get("source") != "camera" or sample.get("ready") is not True:
-            errors.append("camera_source_or_readiness")
-        if sample.get("error", MISSING) is not None:
-            errors.append("camera_error_missing_or_reported")
-        if not age_valid(frame_age, FRAME_AGE_LIMIT_MS):
-            errors.append("frame_stale_or_invalid_age")
-        if not age_valid(sample.get("acquisition_age_ms"), ACQUISITION_AGE_LIMIT_MS):
-            errors.append("acquisition_stale_or_invalid_age")
+        errors = camera_errors(sample)
         # The API coalesces the mission's capture phase into balloon.
         mission_phases = ("balloon", "capture") if phase == "balloon" else ("goal",)
         if sample.get("phase") != phase or message.get("phase") not in mission_phases:
@@ -314,7 +321,7 @@ class Assessment:
         try:
             message = decode_object(outgoing.get("legacy_jsonl"))
         except (TypeError, ValueError, RecursionError):
-            return ["invalid_legacy_frame"]
+            return camera_errors(sample) + ["invalid_legacy_frame"]
 
         row.update(actual_phase=sample.get("phase"), mission_phase=message.get("phase"),
                    actual_goal_color=sample.get("goal_color"), intent=packet.get("intent"),
@@ -323,8 +330,9 @@ class Assessment:
         if errors:
             return errors
         self.goal_color = sample["goal_color"]
-        self.observe_raw_selection(row, message)
         errors = self.check_progress(sample, packet, row)
+        if row["frame_progress"] != "nonadvancing":
+            self.observe_raw_selection(row, message)
         accepted, avoided, target_error = target_evidence(
             coords, packet, message, self.condition["phase"],
         )
@@ -336,8 +344,20 @@ class Assessment:
         if row["frame_progress"] == "baseline":
             if row["slot"] != 0:
                 return ["timed_frame_has_no_baseline"]
+            self.baseline_frame_time = packet["frame_time_s"]
             row["outcome"] = "baseline"
             return []
+        if message["cmd"] == "LOST" and self.baseline_frame_time is not None:
+            label = message["target"]["label"]
+            if self.outcome_for(label, None) in UNEXPECTED_OUTCOMES:
+                # Mission truncates elapsed milliseconds. Bound the prior acceptance
+                # on the Pi clock without treating the frozen sighting as a live hit.
+                elapsed_ms = (packet["frame_time_s"] - self.baseline_frame_time) * 1000
+                if elapsed_ms >= message["lost_ms"] + 1:
+                    row["unexpected_prior_selection"] = label
+                    self.unexpected_lost_reports[label] += 1
+                elif elapsed_ms >= message["lost_ms"]:
+                    return ["lost_sighting_overlaps_trial_start"]
         if accepted is not None:
             self.accepted_labels[accepted] += 1
         if avoided is not None:
@@ -360,7 +380,9 @@ class Assessment:
             self.results[row["outcome"]] += 1
 
     def selection_result(self, measured_samples):
-        if any(self.raw_results[key] or self.results[key] for key in UNEXPECTED_OUTCOMES):
+        if self.unexpected_lost_reports or any(
+            self.raw_results[key] or self.results[key] for key in UNEXPECTED_OUTCOMES
+        ):
             return "unexpected_selection"
         if not measured_samples:
             return "no_measurements"
@@ -409,6 +431,7 @@ class Assessment:
             "raw_selected_labels": dict(self.raw_selected_labels),
             "raw_avoided_labels": dict(self.raw_avoided_labels),
             "raw_frozen_labels": dict(self.raw_frozen_labels),
+            "in_window_unexpected_lost_reports": dict(self.unexpected_lost_reports),
             "raw_selection_outcomes": dict(self.raw_results),
             "evidence_errors": dict(self.failures),
             "worker_counters": counters,
