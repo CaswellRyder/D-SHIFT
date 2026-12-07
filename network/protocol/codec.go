@@ -36,7 +36,8 @@ func Marshal(key []byte, p Packet) ([]byte, error) {
 	copy(raw[HeaderSize:], p.Payload)
 	mac := hmac.New(sha256.New, key)
 	mac.Write(raw[:len(raw)-TagSize])
-	copy(raw[len(raw)-TagSize:], mac.Sum(nil))
+	var sum [sha256.Size]byte
+	copy(raw[len(raw)-TagSize:], mac.Sum(sum[:0]))
 	return raw, nil
 }
 
@@ -51,7 +52,8 @@ func Unmarshal(key, raw []byte) (Packet, error) {
 	}
 	mac := hmac.New(sha256.New, key)
 	mac.Write(raw[:len(raw)-TagSize])
-	if !hmac.Equal(mac.Sum(nil), raw[len(raw)-TagSize:]) {
+	var sum [sha256.Size]byte
+	if !hmac.Equal(mac.Sum(sum[:0]), raw[len(raw)-TagSize:]) {
 		return p, errPacket
 	}
 	payload := raw[HeaderSize : len(raw)-TagSize]

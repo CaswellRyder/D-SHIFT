@@ -87,8 +87,11 @@ type Client struct {
 	telemetry     *protocol.Telemetry
 	received      time.Time
 	telemetryAt   time.Time
-	unknown       bool
-	journal       *Journal
+	unknown          bool
+	journal          *Journal
+	rxBuf            [protocol.MaxDatagram + 1]byte
+	ifaceCheckedAt   time.Time
+	ifaceCheckedName string
 }
 
 func New(peer string, key []byte, journal *Journal) (*Client, error) {
@@ -237,9 +240,16 @@ func (c *Client) ensureInterface() error {
 		}
 		return nil
 	}
-	if socketOnInterface(c.conn, c.waitInterface) {
+	if c.conn != nil && c.ifaceCheckedName == c.waitInterface && time.Since(c.ifaceCheckedAt) < time.Second {
 		return nil
 	}
+	if socketOnInterface(c.conn, c.waitInterface) {
+		c.ifaceCheckedAt = time.Now()
+		c.ifaceCheckedName = c.waitInterface
+		return nil
+	}
+	c.ifaceCheckedAt = time.Time{}
+	c.ifaceCheckedName = ""
 	if c.conn != nil {
 		if err := c.replaceSocket(nil); err != nil {
 			return err
@@ -410,16 +420,16 @@ func (c *Client) exchange(ctx context.Context, p protocol.Packet, want protocol.
 		if generation != c.generation.Load() {
 			return protocol.Packet{}, start, time.Time{}, ErrLink
 		}
-		var b [protocol.MaxDatagram + 1]byte
-		n, err := c.conn.Read(b[:])
+		n, err := c.conn.Read(c.rxBuf[:])
 		received := time.Now()
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
+			c.ifaceCheckedAt = time.Time{}
 			return protocol.Packet{}, start, time.Time{}, ErrLink
 		}
-		r, err := protocol.Unmarshal(c.key, b[:n])
+		r, err := protocol.Unmarshal(c.key, c.rxBuf[:n])
 		if err != nil || r.Kind != want || r.Sequence != p.Sequence {
 			continue
 		}
@@ -544,6 +554,9 @@ func (c *Client) connect(ctx context.Context) error {
 			return nil
 		}
 		c.expireSession()
+		if generation != c.generation.Load() || c.safetyPending.Load() > 0 {
+			return ErrLink
+		}
 		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -622,7 +635,11 @@ func (c *Client) command(ctx context.Context, kind protocol.Kind, v any) (protoc
 	}
 	c.expireSession()
 	modeNeedsPoll := kind == protocol.Mode && (c.telemetry == nil || time.Since(c.received) >= time.Duration(protocol.FreshMS)*time.Millisecond)
-	if c.session == (protocol.SessionID{}) || time.Since(c.replyAt) > 100*time.Millisecond || modeNeedsPoll {
+	staleThreshold := 100 * time.Millisecond
+	if kind == protocol.Manual {
+		staleThreshold = 450 * time.Millisecond
+	}
+	if c.session == (protocol.SessionID{}) || time.Since(c.replyAt) > staleThreshold || modeNeedsPoll {
 		// A manual sample belongs to this operator instant. Never hold it through
 		// reconnect; polling may reconnect separately and the operator must sample again.
 		if kind == protocol.Manual || kind == protocol.Mode {

@@ -133,7 +133,7 @@ const COLORS = { red_balloon: "#ff3b30", blue_balloon: "#1e90ff", green_balloon:
 let TARGETS = ["red_balloon", "blue_balloon"];
 const short = (label) => label.replace("_balloon", "");
 const title = (label) => short(label).charAt(0).toUpperCase() + short(label).slice(1);
-let token = null, config = null, sequence = 0, paused = false, last = null, image = null;
+let token = null, config = null, sequence = 0, paused = false, last = null, image = null, drawVersion = 0, pollAbort = null, polling = false, sliderRaf = 0;
 
 const fmt = (v, digits = 1, unit = "") => v == null || Number.isNaN(v) ? "–" : `${Number(v).toFixed(digits)}${unit}`;
 
@@ -175,23 +175,28 @@ function draw() {
 
 function table(rows) {
   const body = $("detections");
-  body.replaceChildren();
+  const frag = document.createDocumentFragment();
   if (!rows.length) {
-    const tr = body.insertRow(), td = tr.insertCell();
+    const tr = document.createElement("tr"), td = document.createElement("td");
     td.colSpan = 5; td.className = "dim"; td.textContent = "No candidates in this frame";
+    tr.append(td); frag.append(tr);
+    body.replaceChildren(frag);
     return;
   }
   for (const d of [...rows].sort((a, b) => displayed(b) - displayed(a) || b.score - a.score)) {
-    const tr = body.insertRow();
-    const label = tr.insertCell(), sw = document.createElement("span");
+    const tr = document.createElement("tr");
+    const label = document.createElement("td"), sw = document.createElement("span");
     sw.className = "swatch"; sw.style.background = COLORS[d.label];
     label.append(sw, d.label);
-    tr.insertCell().textContent = d.score.toFixed(3);
-    tr.insertCell().textContent = displayed(d) ? "shown" : d.suppressed ? (d.suppression_reason || "suppressed").replaceAll("_", " ") : d.label === "background" ? "background" : "below threshold";
-    tr.insertCell().textContent = d.box.join(", ");
-    tr.insertCell().textContent = `${d.box[2] - d.box[0]}×${d.box[3] - d.box[1]}`;
+    const tdScore = document.createElement("td"); tdScore.textContent = d.score.toFixed(3);
+    const tdState = document.createElement("td"); tdState.textContent = displayed(d) ? "shown" : d.suppressed ? (d.suppression_reason || "suppressed").replaceAll("_", " ") : d.label === "background" ? "background" : "below threshold";
+    const tdBox = document.createElement("td"); tdBox.textContent = d.box.join(", ");
+    const tdSize = document.createElement("td"); tdSize.textContent = `${d.box[2] - d.box[0]}×${d.box[3] - d.box[1]}`;
+    tr.append(label, tdScore, tdState, tdBox, tdSize);
     if (!displayed(d)) tr.className = "dim";
+    frag.append(tr);
   }
+  body.replaceChildren(frag);
 }
 
 function setText(id, value) { $(id).textContent = value; }
@@ -226,10 +231,11 @@ function update(state) {
   setText("badge", `frame ${state.sequence} · ${config.source}`);
   table(row.detections);
   if (state.frame) {
+    const version = ++drawVersion;
     const next = new Image();
-    next.onload = () => { image = next; draw(); };
+    next.onload = () => { if (version !== drawVersion) return; image = next; draw(); };
     next.src = `data:image/jpeg;base64,${state.frame}`;
-  } else draw();
+  } else { drawVersion++; draw(); }
 }
 
 function recording(r) {
@@ -256,16 +262,34 @@ function sceneBody(seconds) {
            seconds, notes: $("notes").value };
 }
 
+function stopPolling() {
+  if (pollAbort) { pollAbort.abort(); pollAbort = null; }
+}
+
 async function poll() {
-  for (;;) {
-    try {
-      const response = await fetch(`/api/state?after=${sequence}`);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      update(await response.json());
-    } catch (err) {
-      setText("badge", `connection lost (${err.message}); retrying`);
-      await new Promise((r) => setTimeout(r, 1000));
+  if (polling || paused || document.hidden) return;
+  polling = true;
+  try {
+    while (!paused && !document.hidden) {
+      const ctrl = new AbortController();
+      pollAbort = ctrl;
+      const signal = typeof AbortSignal.any === "function" ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(8000)]) : ctrl.signal;
+      try {
+        const response = await fetch(`/api/state?after=${sequence}`, { signal });
+        if (ctrl.signal.aborted || paused || document.hidden) break;
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        update(await response.json());
+      } catch (err) {
+        if (ctrl.signal.aborted || paused || document.hidden) break;
+        setText("badge", `connection lost (${err.message}); retrying`);
+        await new Promise((r) => setTimeout(r, 1000));
+      } finally {
+        if (pollAbort === ctrl) pollAbort = null;
+      }
     }
+  } finally {
+    polling = false;
+    if (!paused && !document.hidden) poll();
   }
 }
 
@@ -291,10 +315,15 @@ async function start() {
 
 $("threshold").addEventListener("input", () => {
   setText("thresholdValue", Number($("threshold").value).toFixed(2));
-  if (last) { table(last.row.detections); draw(); }
+  if (last && !sliderRaf) sliderRaf = requestAnimationFrame(() => { sliderRaf = 0; if (last) { table(last.row.detections); draw(); } });
 });
 for (const id of ["showRejected", "showSuppressed"]) $(id).addEventListener("change", draw);
-$("pause").addEventListener("click", () => { paused = !paused; $("pause").textContent = paused ? "Resume" : "Pause"; });
+$("pause").addEventListener("click", () => {
+  paused = !paused;
+  $("pause").textContent = paused ? "Resume" : "Pause";
+  if (paused) stopPolling(); else poll();
+});
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopPolling(); else poll(); });
 $("save").addEventListener("click", () => {
   const link = document.createElement("a");
   link.download = `pi-frame-${last ? last.sequence : 0}.png`;

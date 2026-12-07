@@ -24,6 +24,10 @@ TEMPLATES = ('Laptop/flight_lab.py', 'Laptop/pi_helper.py',
              'Verify Package.command', 'connection.example.json')
 DOCUMENTS = ('START HERE.html',)
 RUNTIME_EVIDENCE = 'models/v1.0.0/evidence/runtime-build.json'
+MOUNT_PROFILES = {
+    'split-d-45mm': 'configs/camera_mount_split_d_45mm.json',
+    'split-e-150mm': 'configs/camera_mount_split_e_150mm.json',
+}
 
 
 def digest(path):
@@ -85,7 +89,7 @@ def runtime_calibration(path):
 
 
 def package(repo, balloon_model, goal_model, runtime, output, source_revision,
-            lens_calibration=None):
+            lens_calibration=None, mount_profile=None):
     """Read only explicit source/templates and supplied artifacts; return transfer paths."""
     repo, output = Path(repo).resolve(), Path(output).absolute()
     archive_path = output.with_suffix('.zip')
@@ -123,7 +127,10 @@ def package(repo, balloon_model, goal_model, runtime, output, source_revision,
         copy_file(staging / 'connection.example.json', staging / 'connection.json')
         bundle = staging / 'Pi Bundle'
         for relative in PI_FILES:
-            copy_file(repo / relative, bundle / relative, repo)
+            source = relative
+            if relative == 'configs/camera_mount.json' and mount_profile is not None:
+                source = MOUNT_PROFILES[mount_profile]
+            copy_file(repo / source, bundle / relative, repo)
         copy_file(repo / 'scripts/lab_session.py', staging / 'Laptop/lab_session.py', repo)
         if lens is not None:
             if digest(lens_calibration) != lens['source_calibration_sha256']:
@@ -153,6 +160,8 @@ def package(repo, balloon_model, goal_model, runtime, output, source_revision,
                         hardware='Existing configured Raspberry Pi Zero W ARMv6')
         if lens is not None:
             manifest['lens_calibration_file'] = 'configs/lens-calibration.json'
+        if mount_profile is not None:
+            manifest['mount_profile'] = mount_profile
         write_json(bundle / 'manifest.json', manifest)
         write_json(staging / 'RELEASE-MANIFEST.json', dict(
             schema=1, source_revision=source_revision, status='research lab prerelease',
@@ -199,10 +208,12 @@ def main():
     parser.add_argument('--source-revision', required=True)
     parser.add_argument('--lens-calibration', type=Path,
                         help='Explicitly include and use this provisional lens in the new kit')
+    parser.add_argument('--mount-profile', choices=sorted(MOUNT_PROFILES))
     args = parser.parse_args()
     try:
         print(json.dumps(package(ROOT, args.balloon_model, args.goal_model, args.runtime,
-                                 args.output, args.source_revision, args.lens_calibration), indent=2))
+                                 args.output, args.source_revision, args.lens_calibration,
+                                 args.mount_profile), indent=2))
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, str(error) + '\n')
 

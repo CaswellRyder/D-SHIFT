@@ -1,22 +1,37 @@
 # DTR ESP32-S3 flight driver: integration
 
-Replaces `esp32_manual_motors` once bench-verified. Wire contract: I2C v2, 24-byte
-E1/E2 (Pi -> ESP) and E3 (ESP -> Pi), slave 0x42, 100 kHz, little endian, CRC-8
-(poly 0x07, init 0x00) over bytes 0..22.
+The Pi and XIAO use I2C v2 at 100 kHz with slave address `0x42`. The Pi sends
+`E1` control and `E2` guidance frames. The XIAO returns `E3` status frames.
+Frames are 24 bytes, little-endian, with CRC-8 (poly `0x07`, init `0x00`) over
+bytes 0 through 22.
 
 ## Wiring (4-fan centerline airframe, `DTR_AIRFRAME_4FAN=1`, default)
 
-| Signal | XIAO pin | GPIO | 4-fan role (`DTR_AIRFRAME_4FAN=1`) | Legacy role (`DTR_AIRFRAME_4FAN=0`) |
-|---|---|---|---|---|
-| Pi pin 3 SDA | D4 | 5 | I2C slave 0x42 SDA | I2C slave 0x42 SDA |
-| Pi pin 5 SCL | D5 | 6 | I2C slave 0x42 SCL | I2C slave 0x42 SCL |
-| ESC channel 0 | D0 | 1 | **Black deck lift (Z)** | Left thrust |
-| ESC channel 1 | D1 | 2 | **Yellow tail yaw** | Right thrust |
-| ESC channel 2 | D3 | 4 | **Yellow mid-aft forward (X)** | Forward thrust |
-| ESC channel 3 | D8 | 7 | **White front capture / score fan** | Aux / capture fan |
-| Enable switch (normally open, to GND) | D9 | 8 | Hard motor cutoff | Hard motor cutoff |
+| Signal | XIAO pin | GPIO | Connection |
+|---|---|---|---|
+| Pi I2C SDA | D4 | 5 | Pi header pin 3 |
+| Pi I2C SCL | D5 | 6 | Pi header pin 5 |
+| ESC channel 0 | D0 | 1 | Black deck lift fan |
+| ESC channel 1 | D1 | 2 | Yellow tail yaw fan |
+| ESC channel 2 | D3 | 4 | Yellow mid-aft forward fan |
+| ESC channel 3 | D8 | 7 | White front capture and release fan |
+| Enable switch | D9 | 8 | Normally open switch to ground |
+| BNO055 UART RX | D6 (TX) | 43 | BNO055 SCL / QT yellow |
+| BNO055 UART TX | D7 (RX) | 44 | BNO055 SDA / QT blue |
 
-- Common ground: Pi, ESP32 and every ESC signal ground. 3.3 V I2C pull-ups.
+- Common ground: Pi, ESP32, BNO055 and every ESC signal ground. 3.3 V I2C pull-ups.
+- **Adafruit BNO055 STEMMA QT (Rev D)**
+  - Set `PS1 -> 3V` for UART mode. Connect QT red to `3V3` and black to `GND`.
+    The default UART link uses `D6`/`D7` at `115200 8N1`. The driver alternates
+    the TX/RX pin assignment on retries after a fault.
+  - Mount the board flat under the left aft bay at `(-72, -24, -8) mm`, **chip
+    face down**, with the plugged STEMMA QT socket toward the white nose fan.
+    A right turn viewed from above should give positive `gz`. The Euler angles
+    in serial status use the chip frame.
+  - `IMUPLUS` uses the gyro and accelerometer. AUTO reads the gyro at 50 Hz.
+    The driver checks mode and units at startup and every 100 ms while sampling.
+    A mismatch invalidates the gyro and starts recovery. With an unavailable
+    gyro the controller uses vision-based damping.
 - D9 open is a hard motor cutoff and disarm, applied on the first raw open
   sample (no debounce on the cut). It is not a battery disconnect: keep a
   separate battery-level kill.
@@ -36,22 +51,25 @@ E1/E2 (Pi -> ESP) and E3 (ESP -> Pi), slave 0x42, 100 kHz, little endian, CRC-8
 - **Optional Elegoo HC-SR04 ultrasonic sensor (on Raspberry Pi, opt-in):**
   - HC-SR04 `VCC` -> Pi 5 V (pin 2 or 4), `GND` -> Pi GND (pin 6 or 9).
   - HC-SR04 `Trig` -> Pi GPIO23 (pin 16, direct 3.3 V logic output).
-  - HC-SR04 `Echo` (**5 V output — DO NOT wire directly to Pi GPIO!**) ->
-    voltage divider `1 kOhm` series from Echo to Pi GPIO24 (pin 18) and
-    `2 kOhm` from Pi GPIO24 to GND (yields ~3.33 V max at GPIO24).
+  - The HC-SR04 `Echo` output is 5 V. Use a voltage divider with `1 kOhm` from
+    Echo to Pi GPIO24 (pin 18) and `2 kOhm` from GPIO24 to GND. The divider
+    yields about 3.33 V at GPIO24.
   - Enable in `pi_flight_lab.py` with `--ultrasonic-trig 23 --ultrasonic-echo 24 --ultrasonic-capture-cm 18`
     (requires `pigpiod`; fails closed with `sonar_held=False` if unavailable).
 
-## Flashing (Arduino IDE)
+## Build and flash
 
-1. Open `dtr_esp32_flight_driver.ino`. Keep all `dtr_*.h` headers next to it.
-2. Board: Seeed XIAO ESP32S3 (`esp32:esp32:XIAO_ESP32S3`), core Arduino-ESP32 3.3.12,
-   USB CDC On Boot: Enabled.
-3. First flash: set `DTR_BENCH_DRY_RUN` to `1` in `dtr_config.h`. No PWM is attached
-   and motor values only appear on Serial.
-4. Remove propellers and disconnect ESC batteries before every upload.
-5. Serial monitor at 115200. Commands: `status`, `disarm`, `estop`, `verbose on`,
-   `verbose off`. You can't arm, resume or reset an E-stop from serial.
+With Arduino-ESP32 3.3.12 installed, run from the repository root:
+
+    arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3 firmware/dtr_esp32_flight_driver
+
+For a dry-run build, add `--build-property 'compiler.cpp.extra_flags=-DDTR_BENCH_DRY_RUN=1'`
+to that command. The dry-run build reports motor values on serial without
+attaching PWM. In Arduino IDE, select Seeed XIAO ESP32S3 with USB CDC On Boot
+enabled. Remove propellers and disconnect ESC batteries before uploading.
+
+The serial monitor runs at 115200 and accepts `status`, `disarm`, `estop`,
+`verbose on` and `verbose off`. Arm, Resume and E-stop reset use the control link.
 
 Host tests (no ESP32 toolchain needed): `./scripts/test_flight_driver.sh`.
 
@@ -128,6 +146,10 @@ moment can corrupt or fail the read.
 2. Start pi-link with the motor bus. Serial shows the session, and E3 reaches the
    console (`esp_status.mode = pause`). Do the clock-stretching bench check
    above here, before going further.
+   With props off and D9 still open, observe `verbose on` for 60 seconds.
+   Check that `imu=ok` stays steady, `gz` is near zero at rest, and `gz` goes
+   positive when you turn the nose right. Check cutoff timing separately under
+   a bus fault on the installed XIAO.
 3. Close D9 (`enable=1`). Resume, hold ARM 2 s, check `armed=1`.
 4. Drive each axis and confirm the signed `m=` values (`m[0]=lift, m[1]=yaw, m[2]=fwd, m[3]=capture`):
    - `R`/`F` (up/down) drives `m[0]` positive/negative (or 0 for down in 1D mode);
@@ -139,15 +161,22 @@ moment can corrupt or fail the read.
    restart pi-link (`cycle=1`, then open and close D9).
 6. AUTO in dry run: point the camera at a target, request AUTO and watch
    `owner=vision`, `airframe=4fan`, and the yaw sign. Take over with any manual key.
-7. Reflash with `DTR_BENCH_DRY_RUN 0`, props off and ESC batteries on. Repeat steps
-   3 to 5 and confirm the ESCs arm cleanly at `1500 us` (3D build) or `1000 us` (1D build).
+7. Flash the flight build with propellers off and ESC batteries disconnected.
+   Then connect the ESC batteries, repeat steps 3 to 5 and confirm the ESCs
+   arm cleanly at `1500 us` (3D build) or `1000 us` (1D build).
 
-## Flight progression
+## Autonomous mission
 
-1. Props on, tethered, manual only at the 25% PWM cap.
-2. Tethered AUTO SEARCH only. Check the sweep direction (default left), step
-   timing (0.9 s turn, 1 s observe, 6 steps) and the stop at neutral.
-3. Tethered TRACK and FAN_ON. Tune the `PROVISIONAL` gains in `dtr_config.h`: yaw
-   P, the 12 degree forward gate, elevation P and `kAutoAuthority`.
-4. ENTER and AVOID passes on a real goal, with a human holding takeover.
-5. Raise `PWM_MAX_US` only if the measured thrust requires it.
+- On entry to AUTO in the balloon phase with the capture fan off, the driver
+  commands a 2.5 s launch climb with forward thrust. Stale guidance cancels
+  the launch command.
+- Blind search defaults to right yaw to use the cambered yaw blade's forward
+  thrust. The nominal 360-degree scan uses six timed steps, each with a 0.9 s
+  turn and 1 s observation window. A left-search hint from the Pi reverses
+  the turn. Actual heading change depends on the airframe.
+- After each scan, the craft moves forward and changes height. The four-cycle
+  vertical sweep commands mid to high, back to mid, down to low, then back
+  to mid. The sequence uses timed thrust and repeats while searching.
+- Vision guidance drives target tracking and capture. In the goal phase,
+  `ENTER` guidance drives the approach and reverses the front fan to release
+  the balloon. Manual input takes over from AUTO.

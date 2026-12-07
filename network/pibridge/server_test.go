@@ -133,10 +133,13 @@ func TestJournalExclusiveAndFailure(t *testing.T) {
 	}
 }
 func TestSourceNormalizationAndHTTP(t *testing.T) {
-	fixture := `{"source":"camera","ready":true,"frame_age_ms":10,"phase":"search","goal_color":"red","metrics":{"fps":12},"flight_telemetry":{"coordinates":{"target":{"label":"red","score":0.9,"box_px":[1,2,3,4],"body_xyz_m":[1,2,3],"yaw_err_deg":2,"age_ms":10},"avoid":{"label":"blue","score":0.8,"box_px":[4,5,6,7],"body_xyz_m":[3,2,1]}},"mapping_status":{"lens_calibrated":true,"mount_calibrated":false},"outgoing":{"draft_packet":{"seq":10,"intent":"TRACK"}}}}`
+	fixture := `{"source":"camera","ready":true,"frame_age_ms":10,"phase":"search","goal_color":"red","metrics":{"fps":12},"flight_telemetry":{"coordinates":{"target":{"label":"red","score":0.9,"box_px":[1,2,3,4],"body_xyz_m":[1,2,3],"yaw_err_deg":2,"age_ms":10},"avoid":{"label":"blue","score":0.8,"box_px":[4,5,6,7],"body_xyz_m":[3,2,1]}},"mapping_status":{"lens_calibrated":true,"mount_calibrated":false,"mount_pose_estimated":true},"outgoing":{"draft_packet":{"seq":10,"intent":"TRACK"}}}}`
 	v := Normalize([]byte(fixture))
 	if !v.Ready || v.Target == nil || v.Target.Box == nil || v.Avoid == nil || v.FrameSequence == nil {
 		t.Fatalf("bad normalization %+v", v)
+	}
+	if v.MountPoseEstimated == nil || !*v.MountPoseEstimated || v.MountCalibrated == nil || *v.MountCalibrated {
+		t.Fatal("estimated mount provenance lost", v)
 	}
 	s := NewServer(&recording{ok: true}, nil)
 	s.Source = &Source{vision: v, fetched: time.Now()}

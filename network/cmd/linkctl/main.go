@@ -63,6 +63,7 @@ func request(ctx context.Context, base, path string, body any) error {
 			InputGeneration string `json:"input_generation"`
 		}
 		err = json.NewDecoder(io.LimitReader(stateResponse.Body, 16384)).Decode(&state)
+		io.Copy(io.Discard, io.LimitReader(stateResponse.Body, 16))
 		stateResponse.Body.Close()
 		if err != nil || stateResponse.StatusCode != 200 || state.InputGeneration == "" {
 			return fmt.Errorf("fresh control generation unavailable")

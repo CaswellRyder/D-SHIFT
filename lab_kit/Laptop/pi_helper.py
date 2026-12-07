@@ -238,9 +238,10 @@ def _start_locked(payload):
         return existing
     root = Path(config['remote_root'])
     verify_files(root, manifest)
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1',
+    env = dict(os.environ, PYTHONPYCACHEPREFIX='/var/tmp/dtr-pycache',
                PYTHONPATH=str(root / 'src') + ':' + str(root),
                OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1',
+               DTR_CV_THREADS='1', MALLOC_ARENA_MAX='2',
                DTR_TFLITE_LIBRARY=str(root / manifest['runtime_file']))
     command = ['python3', '-u', str(root / 'scripts/pi_flight_lab.py'),
                '--balloon-model', str(root / manifest['model_files']['balloon']),

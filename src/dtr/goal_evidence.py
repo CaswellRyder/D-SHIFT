@@ -8,10 +8,11 @@ import math
 SHAPES = ("circle", "square", "triangle")
 COLORS = ("orange", "yellow")
 CLASSES = ("background",) + tuple(f"{c}_{s}" for c in COLORS for s in SHAPES)
+_CLASSES_SET = frozenset(CLASSES)
 
 
 def goal_evidence(scores, classes, threshold=.8):
-    if len(classes) != 7 or set(classes) != set(CLASSES):
+    if len(classes) != 7 or set(classes) != _CLASSES_SET:
         raise ValueError("Require the seven-class goal taxonomy")
     values = [float(s) for s in scores]
     if (len(values) != len(classes) or any(not math.isfinite(s) or not 0 <= s <= 1 for s in values)

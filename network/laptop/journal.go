@@ -1,6 +1,7 @@
 package laptop
 
 import (
+	"bufio"
 	"dtr.local/link/protocol"
 	"encoding/json"
 	"errors"
@@ -10,9 +11,15 @@ import (
 	"time"
 )
 
+type journalRecord struct {
+	Time    time.Time         `json:"time"`
+	Event   string            `json:"event"`
+	Receipt *protocol.Receipt `json:"receipt,omitempty"`
+}
+
 type Journal struct {
 	f      *os.File
-	q      chan any
+	q      chan journalRecord
 	ok     atomic.Bool
 	mu     sync.Mutex
 	closed bool
@@ -24,21 +31,41 @@ func NewJournal(path string) (*Journal, error) {
 	if e != nil {
 		return nil, e
 	}
-	j := &Journal{f: f, q: make(chan any, 128), done: make(chan struct{})}
+	j := &Journal{f: f, q: make(chan journalRecord, 512), done: make(chan struct{})}
 	j.ok.Store(true)
 	go func() {
 		defer close(j.done)
-		enc := json.NewEncoder(f)
-		for x := range j.q {
-			if enc.Encode(x) != nil {
-				j.ok.Store(false)
+		bw := bufio.NewWriterSize(f, 16*1024)
+		enc := json.NewEncoder(bw)
+		flushTicker := time.NewTicker(time.Second)
+		defer flushTicker.Stop()
+		for {
+			select {
+			case x, ok := <-j.q:
+				if !ok {
+					if bw.Flush() != nil {
+						j.ok.Store(false)
+					}
+					if f.Sync() != nil {
+						j.ok.Store(false)
+					}
+					if f.Close() != nil {
+						j.ok.Store(false)
+					}
+					return
+				}
+				if enc.Encode(x) != nil {
+					j.ok.Store(false)
+				} else if len(j.q) == 0 || x.Event == "safety_receipt" || x.Event == "mission_unknown" {
+					if bw.Flush() != nil {
+						j.ok.Store(false)
+					}
+				}
+			case <-flushTicker.C:
+				if bw.Buffered() > 0 && bw.Flush() != nil {
+					j.ok.Store(false)
+				}
 			}
-		}
-		if f.Sync() != nil {
-			j.ok.Store(false)
-		}
-		if f.Close() != nil {
-			j.ok.Store(false)
 		}
 	}()
 	return j, nil
@@ -51,11 +78,7 @@ func (j *Journal) Record(event string, r *protocol.Receipt) {
 		return
 	}
 	select {
-	case j.q <- struct {
-		Time    time.Time         `json:"time"`
-		Event   string            `json:"event"`
-		Receipt *protocol.Receipt `json:"receipt,omitempty"`
-	}{time.Now().UTC(), event, r}:
+	case j.q <- journalRecord{Time: time.Now().UTC(), Event: event, Receipt: r}:
 	default:
 		j.ok.Store(false)
 	}

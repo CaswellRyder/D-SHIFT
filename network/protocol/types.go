@@ -117,21 +117,22 @@ type Target struct {
 	AgeMS   *float64    `json:"age_ms"`
 }
 type Vision struct {
-	Source          string   `json:"source"`
-	Ready           bool     `json:"ready"`
-	AgeMS           *float64 `json:"age_ms"`
-	FrameSequence   *uint64  `json:"frame"`
-	Phase           *string  `json:"phase"`
-	GoalColor       *string  `json:"goal"`
-	Intent          *string  `json:"intent"`
-	Fan             *bool    `json:"fan,omitempty"`
-	Target          *Target  `json:"target"`
-	Avoid           *Target  `json:"avoid"`
-	FPS             *float64 `json:"fps"`
-	LensCalibrated  *bool    `json:"lens_calibrated"`
-	MountCalibrated *bool    `json:"mount_calibrated"`
-	RangeQualified  bool     `json:"range_qualified"`
-	Error           string   `json:"error,omitempty"`
+	Source             string   `json:"source"`
+	Ready              bool     `json:"ready"`
+	AgeMS              *float64 `json:"age_ms"`
+	FrameSequence      *uint64  `json:"frame"`
+	Phase              *string  `json:"phase"`
+	GoalColor          *string  `json:"goal"`
+	Intent             *string  `json:"intent"`
+	Fan                *bool    `json:"fan,omitempty"`
+	Target             *Target  `json:"target"`
+	Avoid              *Target  `json:"avoid"`
+	FPS                *float64 `json:"fps"`
+	LensCalibrated     *bool    `json:"lens_calibrated"`
+	MountCalibrated    *bool    `json:"mount_calibrated"`
+	MountPoseEstimated *bool    `json:"mount_pose_estimated,omitempty"`
+	RangeQualified     bool     `json:"range_qualified"`
+	Error              string   `json:"error,omitempty"`
 }
 type ESPStatus struct {
 	Connected        bool     `json:"connected"`

@@ -12,9 +12,11 @@ class LensModel:
         self.K = np.array(K, dtype=np.float64, copy=True)
         self.D = np.asarray(D, dtype=np.float64).reshape(4, 1).copy()
         self.width, self.height = map(int, image_size)
-        self.calibrated, self.rms = bool(calibrated), rms
+        self.calibrated = bool(calibrated)
+        self.rms = None if rms is None else float(rms)
         if (self.K.shape != (3, 3) or not np.isfinite(self.K).all()
                 or not np.isfinite(self.D).all() or min(self.width, self.height) <= 0
+                or (self.rms is not None and (not np.isfinite(self.rms) or self.rms < 0))
                 or min(self.K[0, 0], self.K[1, 1]) <= 0):
             raise ValueError("Invalid fisheye calibration")
 

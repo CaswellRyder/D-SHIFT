@@ -75,7 +75,7 @@ struct Pi {
   Frame autonomy() { return e1(Mode::AUTO); }
   Frame e2(Cmd c, uint8_t flags = 0, int16_t yaw_cd = kMissingSigned, int16_t elev = kMissingSigned,
            uint16_t travel = kMissingTravel, uint16_t age = kUnknownAge, uint8_t source = kSourceVision,
-           Phase ph = Phase::BALLOON) {
+           Phase ph = Phase::BALLOON, uint8_t lost = kNotLost) {
     E2Frame g;
     g.session = session;
     g.seq = ++e2seq;
@@ -92,7 +92,7 @@ struct Pi {
     g.elev_cm = elev;
     g.travel_cm = travel;
     g.age_ms = age;
-    g.lost_100ms = kNotLost;
+    g.lost_100ms = lost;
     Frame out{};
     encode_e2(g, out.data());
     return out;
@@ -516,57 +516,82 @@ static E2Frame decoded(const Frame& f) {
 static void test_guidance() {
   Pi pi;
   AutoGuidance ag;
-  // SEARCH default left; bounded turn-and-observe; repeated frames never restart.
-  const uint32_t period = kSearchTurnMs + kSearchObserveMs;
-  for (uint32_t t = 0; t < period * (kSearchMaxSteps + 1); t += 20) {
-    const E2Frame g = decoded(pi.e2(Cmd::SEARCH));  // a brand-new frame every call
+  // SEARCH repeats its sweep with a balanced 4-cycle vertical altitude pattern
+  // (mid -> high -> mid -> low -> mid) and defaults to forward-blade RIGHT yaw.
+  constexpr uint32_t period = kSearchTurnMs + kSearchObserveMs;
+  constexpr uint32_t scan = period * kSearchMaxSteps;
+  constexpr uint32_t cycle = scan + kSearchRelocateMoveMs + kSearchObserveMs;
+  static constexpr float kAltDir[4] = {1.0f, -1.0f, -1.0f, 1.0f};
+  for (uint32_t t = 0; t <= 4 * cycle; t += 20) {
+    const bool holding = t >= cycle;
+    const E2Frame g = decoded(pi.e2(Cmd::SEARCH, holding ? E2_FAN_REQUESTED : 0));
     const BodyCmd c = ag.update(g, true, 1000 + t);
-    const uint32_t step = t / period;
-    const bool turning = step < kSearchMaxSteps && (t % period) < kSearchTurnMs;
-    CHECK_NEAR(c.yaw, turning ? -kSearchYaw : 0.0f, 1e-6);
-    CHECK(c.forward == 0.0f && c.up == 0.0f && c.right == 0.0f && !c.fan_on);
+    const uint32_t within_cycle = t % cycle;
+    const uint32_t cidx = t / cycle;
+    const bool turning = within_cycle < scan && within_cycle % period < kSearchTurnMs;
+    const bool moving = within_cycle >= scan && within_cycle < scan + kSearchRelocateMoveMs;
+    CHECK_NEAR(c.yaw, turning ? kSearchYaw : 0.0f, 1e-6);
+    CHECK_NEAR(c.forward, moving ? kSearchRelocateForward : 0.0f, 1e-6);
+    const float relocate_up = kAltDir[cidx % 4u] * kSearchRelocateUp;
+    CHECK_NEAR(c.up, moving ? relocate_up : 0.0f, 1e-6);
+    CHECK(c.right == 0.0f && c.fan_on == holding);
   }
-  CHECK(ag.search_exhausted(1000 + period * kSearchMaxSteps));
-  // Non-SEARCH command resets the sweep; SEARCH_RIGHT turns right.
-  ag.update(decoded(pi.e2(Cmd::LOST)), true, 50000);
+  CHECK(ag.search_step() == 0);
+  ImuSample spinning;
+  spinning.valid = true;
+  spinning.yaw_rate_deg_s = 20.0f;
+  const auto search = decoded(pi.e2(Cmd::SEARCH));
+  const uint32_t start = 1000 + 4 * cycle;
+  const BodyCmd observe = ag.update(search, true, start + kSearchTurnMs, spinning);
+  CHECK(observe.yaw < 0.0f && observe.forward == 0.0f && observe.up == 0.0f);
+  const BodyCmd relocate = ag.update(search, true, start + scan, spinning);
+  CHECK(relocate.yaw < 0.0f && relocate.forward > 0.0f && relocate.up > 0.0f);
+  // Non-SEARCH command resets the sweep; default and SEARCH_RIGHT turn right, SEARCH_LEFT reverses left.
+  ag.update(decoded(pi.e2(Cmd::LOST)), true, 100000);
   CHECK(!ag.searching());
-  CHECK_NEAR(ag.update(decoded(pi.e2(Cmd::SEARCH, E2_SEARCH_RIGHT)), true, 50020).yaw, kSearchYaw, 1e-6);
+  CHECK_NEAR(ag.update(decoded(pi.e2(Cmd::SEARCH, E2_SEARCH_RIGHT)), true, 100020).yaw, kSearchYaw, 1e-6);
   // Direction latches per step: a mid-turn flip waits for the next step.
-  CHECK_NEAR(ag.update(decoded(pi.e2(Cmd::SEARCH, E2_SEARCH_LEFT)), true, 50400).yaw, kSearchYaw, 1e-6);
-  CHECK_NEAR(ag.update(decoded(pi.e2(Cmd::SEARCH, E2_SEARCH_LEFT)), true, 50020 + period).yaw, -kSearchYaw,
+  CHECK_NEAR(ag.update(decoded(pi.e2(Cmd::SEARCH, E2_SEARCH_LEFT)), true, 100400).yaw, kSearchYaw, 1e-6);
+  CHECK_NEAR(ag.update(decoded(pi.e2(Cmd::SEARCH, E2_SEARCH_LEFT)), true, 100020 + period).yaw, -kSearchYaw,
              1e-6);
   // Stale resets the sweep too.
-  CHECK(ag.update(decoded(pi.e2(Cmd::SEARCH)), false, 60000).neutral());
+  CHECK(ag.update(decoded(pi.e2(Cmd::SEARCH)), false, 110000).neutral());
   CHECK(!ag.searching());
-  ag.update(decoded(pi.e2(Cmd::SEARCH)), true, 60020);
+  ag.update(decoded(pi.e2(Cmd::SEARCH)), true, 110020);
   CHECK(ag.searching() && ag.search_step() == 0);
 
   // TRACK: yaw-first, yaw-gated forward.
-  BodyCmd c = ag.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 1000, 50)), true, 70000);
+  BodyCmd c = ag.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 1000, 50)), true, 120000);
   CHECK_NEAR(c.yaw, (10.0f - kYawDeadbandDeg) * kYawKpPerDeg, 1e-5);
   CHECK_NEAR(c.up, (50.0f - kElevDeadbandCm) * kElevKpPerCm, 1e-5);
   CHECK_NEAR(c.forward, kTrackForward * (1.0f - 10.0f / kYawGateDeg), 1e-5);
-  c = ag.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 150, 3)), true, 70020);
+  c = ag.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 150, 3)), true, 120020);
   CHECK(c.yaw == 0.0f && c.up == 0.0f);  // inside deadbands
   CHECK_NEAR(c.forward, kTrackForward * (1.0f - 1.5f / kYawGateDeg), 1e-5);
-  c = ag.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, -1500)), true, 70040);
+  c = ag.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, -1500)), true, 120040);
   CHECK(c.forward == 0.0f && c.yaw < 0.0f);  // outside the yaw gate: turn only
-  c = ag.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 0, kMissingSigned, 30)), true, 70060);
+  c = ag.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 0, kMissingSigned, 30)), true, 120060);
   CHECK_NEAR(c.forward, kTrackForward * kApproachMinScale, 1e-5);  // close: slow approach
-  c = ag.update(decoded(pi.e2(Cmd::TRACK, 0, 500, 50, kMissingTravel, 900)), true, 70080);
+  c = ag.update(decoded(pi.e2(Cmd::TRACK, 0, 500, 50, kMissingTravel, 900)), true, 120080);
   CHECK(c.neutral());  // frozen sighting (not fresh, age > 800): never chase
-  c = ag.update(decoded(pi.e2(Cmd::TRACK, 0, 500, kMissingSigned, kMissingTravel, 800)), true, 70100);
+  c = ag.update(decoded(pi.e2(Cmd::TRACK, 0, 500, kMissingSigned, kMissingTravel, 800)), true, 120100);
   CHECK(c.forward > 0.0f && c.yaw > 0.0f);  // recent sighting by age
   c = ag.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, kMissingSigned, 40)), true, 70120);
   CHECK(c.forward == 0.0f && c.yaw == 0.0f && c.up > 0.0f);  // no bearing: no forward
 
-  // LOST: immediate neutral; fan only if requested during CAPTURE.
+  // LOST: immediate motion neutral while retaining requested suction in CAPTURE or GOAL.
   c = ag.update(decoded(pi.e2(Cmd::LOST, E2_FAN_REQUESTED, 400)), true, 71000);
   CHECK(c.neutral() && !c.fan_on);
   c = ag.update(decoded(pi.e2(Cmd::LOST, E2_FAN_REQUESTED, 400, kMissingSigned, kMissingTravel, kUnknownAge,
                               kSourceVision, Phase::CAPTURE)),
                 true, 71020);
   CHECK(c.neutral() && c.fan_on);
+  const auto goal_loss = decoded(pi.e2(Cmd::LOST, E2_FAN_REQUESTED, 400, kMissingSigned, kMissingTravel,
+                                      220, kSourceVision, Phase::GOAL, 2));
+  c = ag.update(goal_loss, true, 71040);
+  CHECK(c.neutral() && c.fan_on && c.fan > 0.0f);
+  c = ag.update(goal_loss, false, 71060);
+  CHECK(c.neutral() && !c.fan_on);
 
   // FAN_ON: gentler centering, slow forward, fan on.
   c = ag.update(decoded(pi.e2(Cmd::FAN_ON, E2_FOLLOW_FRESH, 1000, 50)), true, 72000);
@@ -574,17 +599,27 @@ static void test_guidance() {
   CHECK_NEAR(c.yaw, (10.0f - kYawDeadbandDeg) * kYawKpPerDeg * kFanCenterGainScale, 1e-5);
   CHECK_NEAR(c.forward, kFanForward * (1.0f - 10.0f / kYawGateDeg), 1e-5);
   CHECK(c.forward < kTrackForward);
+  auto occluded = decoded(pi.e2(Cmd::FAN_ON, E2_FAN_REQUESTED, kMissingSigned, kMissingSigned,
+                                kMissingTravel, kUnknownAge, kSourceVision, Phase::CAPTURE));
+  occluded.label = kLabelNone;
+  c = ag.update(occluded, true, 72020);
+  CHECK_NEAR(c.forward, kFanForward, 1e-5);
+  CHECK(c.yaw == 0.0f && c.up == 0.0f && c.fan > 0.0f);
+  c = ag.update(occluded, false, 72040);
+  CHECK(c.neutral() && !c.fan_on);
 
   // ENTER: aligned pass-through, then bounded coast when frozen.
   c = ag.update(decoded(pi.e2(Cmd::ENTER, E2_FOLLOW_FRESH, 0)), true, 73000);
   CHECK_NEAR(c.forward, kEnterForward, 1e-5);
-  c = ag.update(decoded(pi.e2(Cmd::ENTER, 0, 300)), true, 73020);
+  const auto frozen = decoded(pi.e2(Cmd::ENTER, 0, 300, kMissingSigned, kMissingTravel,
+                                    kUnknownAge, kSourceVision, Phase::BALLOON, 0));
+  c = ag.update(frozen, true, 73020);
   CHECK(ag.coasting());
   CHECK_NEAR(c.forward, kEnterCoastForward, 1e-5);
   CHECK(c.yaw == 0.0f && c.up == 0.0f);  // never steers toward a frozen target
-  c = ag.update(decoded(pi.e2(Cmd::ENTER, 0, 300)), true, 73020 + kEnterCoastMs - 20);
+  c = ag.update(frozen, true, 73020 + kEnterCoastMs - 20);
   CHECK(c.forward > 0.0f);
-  c = ag.update(decoded(pi.e2(Cmd::ENTER, 0, 300)), true, 73020 + kEnterCoastMs);
+  c = ag.update(frozen, true, 73020 + kEnterCoastMs);
   CHECK(c.neutral());
   c = ag.update(decoded(pi.e2(Cmd::ENTER, E2_FOLLOW_FRESH, 0)), true, 76000);
   CHECK(!ag.coasting() && c.forward > 0.0f);  // fresh target ends the coast
@@ -610,32 +645,48 @@ static void test_guidance() {
     AutoGuidance damp;
     const BodyCmd s1 = damp.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 1000, 0)), true, 90000);
     // Bearing shrinks from 10.0 deg to 7.0 deg over 100 ms (-30 deg/s closing rate).
-    const BodyCmd s2 = damp.update(decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 700, 0)), true, 90100);
+    const auto sample = decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 700, 0, kMissingTravel, 100));
+    const BodyCmd s2 = damp.update(sample, true, 90100);
     const float pure_p = AutoGuidance::yaw_cmd(7.0f, 1.0f);
     CHECK(s1.yaw > pure_p);
     CHECK(s2.yaw < pure_p && s2.yaw > 0.0f);
     CHECK(damp.yaw_rate_deg_s() < 0.0f);
+    CHECK_NEAR(damp.update(sample, true, 90140).yaw, s2.yaw, 1e-6);
+    const auto forwarded = decoded(pi.e2(Cmd::TRACK, E2_FOLLOW_FRESH, 700, 0, kMissingTravel, 180));
+    CHECK_NEAR(damp.update(forwarded, true, 90180).yaw, s2.yaw, 1e-6);
+    CHECK_NEAR(damp.update(forwarded, true, 90460).yaw, pure_p, 1e-6);
   }
 
-  // GOAL phase ENTER: coasts with suction, then pulses reverse blow to eject balloon.
+  // GOAL phase ENTER begins one scoring window even if the hoop stays visible or reappears.
   {
-    AutoGuidance goal_ag;
-    BodyCmd g1 = goal_ag.update(
-        decoded(pi.e2(Cmd::ENTER, E2_FOLLOW_FRESH | E2_FAN_REQUESTED, 0, 0, 80, 20, kSourceVision, Phase::GOAL)),
-        true, 95000);
-    CHECK(g1.forward > 0.0f && g1.fan > 0.0f && g1.fan_on);
-    BodyCmd g2 = goal_ag.update(
-        decoded(pi.e2(Cmd::ENTER, E2_FAN_REQUESTED, 0, 0, 40, 20, kSourceVision, Phase::GOAL)), true, 95020);
-    CHECK(goal_ag.coasting() && g2.forward > 0.0f && g2.fan > 0.0f);
-    // After coast finishes, blow reverses for kEnterBlowMs while forward is neutral.
-    BodyCmd g3 = goal_ag.update(
-        decoded(pi.e2(Cmd::ENTER, E2_FAN_REQUESTED, 0, 0, 40, 20, kSourceVision, Phase::GOAL)),
-        true, 95020 + kEnterCoastMs);
-    CHECK(g3.neutral() && g3.fan < 0.0f && g3.fan_on);
-    BodyCmd g4 = goal_ag.update(
-        decoded(pi.e2(Cmd::ENTER, E2_FAN_REQUESTED, 0, 0, 40, 20, kSourceVision, Phase::GOAL)),
-        true, 95020 + kEnterCoastMs + kEnterBlowMs);
-    CHECK(g4.neutral() && !g4.fan_on && g4.fan == 0.0f);
+    const auto confirmed = decoded(pi.e2(Cmd::ENTER, E2_FAN_REQUESTED, 600, 20, 80, 20,
+                                         kSourceVision, Phase::GOAL));
+    const auto lost = decoded(pi.e2(Cmd::ENTER, E2_FAN_REQUESTED, 600, 20, 40, 80,
+                                    kSourceVision, Phase::GOAL, 0));
+    const auto invalid = decoded(pi.e2(Cmd::ENTER, E2_FOLLOW_FRESH | E2_FAN_REQUESTED, kMissingSigned,
+                                       20, 40, 800, kSourceVision, Phase::GOAL));
+    for (bool loses_hoop : {false, true}) {
+      AutoGuidance goal_ag;
+      const BodyCmd wait = goal_ag.update(invalid, true, 94800);
+      CHECK(!goal_ag.coasting() && wait.neutral() && wait.fan > 0.0f);
+      const BodyCmd frozen_first = goal_ag.update(lost, true, 94900);
+      CHECK(!goal_ag.coasting() && frozen_first.neutral() && frozen_first.fan > 0.0f);
+      for (uint32_t t = 0; t < kEnterCoastMs; t += kControlPeriodMs) {
+        const bool lost_now = loses_hoop && t > 0;
+        const BodyCmd approach = goal_ag.update(lost_now ? lost : confirmed, true, 95000 + t);
+        CHECK(goal_ag.coasting() && approach.forward > 0.0f && approach.fan > 0.0f);
+        CHECK(lost_now ? (approach.yaw == 0.0f && approach.up == 0.0f)
+                       : (approach.yaw > 0.0f && approach.up > 0.0f));
+      }
+      for (uint32_t t = kEnterCoastMs; t < kEnterCoastMs + kEnterBlowMs; t += kControlPeriodMs) {
+        const BodyCmd blow = goal_ag.update(confirmed, true, 95000 + t);
+        CHECK(blow.neutral() && blow.fan == kFanBlowThrottle && blow.fan_on);
+      }
+      const uint32_t end = 95000 + kEnterCoastMs + kEnterBlowMs;
+      const BodyCmd done = goal_ag.update(confirmed, true, end);
+      CHECK(done.neutral() && !done.fan_on);
+      CHECK(goal_ag.update(search, true, end + kControlPeriodMs).yaw > 0.0f && !goal_ag.coasting());
+    }
   }
 
   // Authority: no command, however extreme, exceeds kAutoAuthority.
@@ -1083,7 +1134,7 @@ static void test_auto_and_takeover() {
   std::printf("  %-22s %s\n", "E3 live auto (rig)", hex(live).c_str());
 
   // TRACK 4.5 deg right, 30 cm low: yaw right, forward, no lift (down is buoyancy).
-  rig.run(1000, [&] {
+  rig.run(kAutoLaunchClimbMs + 1000, [&] {
     rig.send(pi.autonomy());
     rig.send(pi.track());
   });
@@ -1158,6 +1209,93 @@ static void test_auto_and_takeover() {
   rig.send(pi.track());
   s = rig.send(pi.autonomy());
   CHECK(s.reject_reason == r8(Reject::PILOT_OVERRIDE));
+}
+
+static void test_launch_climb_and_cutoffs() {
+  auto start_launch = [](Rig& rig, Pi& pi) {
+    bring_up_armed(rig, pi);
+    rig.send(pi.e2(Cmd::SEARCH));
+    CHECK(rig.send(pi.autonomy()).actual_mode == m8(Mode::AUTO));
+    CHECK(rig.a.guidance().launching());
+  };
+  auto keep_vision = [](Rig& rig, Pi& pi) {
+    rig.send(pi.autonomy());
+    rig.send(pi.e2(Cmd::SEARCH));
+  };
+
+  Rig normal;
+  Pi pilot;
+  start_launch(normal, pilot);
+  normal.run(kAutoLaunchClimbMs - kControlPeriodMs, [&] { keep_vision(normal, pilot); });
+  CHECK_NEAR(normal.a.body().forward, kAutoLaunchForward, 1e-6);
+  CHECK_NEAR(normal.a.body().up, kAutoLaunchUp, 1e-6);
+  CHECK(!normal.a.body().fan_on && normal.a.body().yaw == 0.0f);
+  normal.run(kControlPeriodMs);
+  CHECK(!normal.a.guidance().launching() && normal.a.guidance().searching());
+  CHECK(normal.a.body().yaw > 0.0f);
+
+  AutoGuidance gyro_launch;
+  ImuSample rotating;
+  rotating.valid = true;
+  rotating.yaw_rate_deg_s = 20.0f;
+  gyro_launch.start_launch(UINT32_MAX - 50);
+  const auto motion = gyro_launch.update(decoded(pilot.track()), true, 20, rotating);
+  CHECK(motion.up == kAutoLaunchUp && motion.forward == kAutoLaunchForward && motion.yaw < 0.0f);
+
+  enum class Cut { TAKEOVER, PAUSE, SWITCH_OPEN, ESTOP, STALE_E1, STALE_E2 };
+  for (const auto cut : {Cut::TAKEOVER, Cut::PAUSE, Cut::SWITCH_OPEN, Cut::ESTOP,
+                         Cut::STALE_E1, Cut::STALE_E2}) {
+    Rig rig;
+    Pi pi;
+    start_launch(rig, pi);
+    rig.run(200, [&] { keep_vision(rig, pi); });
+    switch (cut) {
+      case Cut::TAKEOVER:
+        CHECK(rig.send(pi.manual()).actual_mode == m8(Mode::MANUAL));
+        break;
+      case Cut::PAUSE:
+        CHECK(rig.send(pi.pause()).actual_mode == m8(Mode::PAUSE));
+        break;
+      case Cut::SWITCH_OPEN:
+        rig.phys = false;
+        rig.a.update(rig.now, rig.phys, rig.ready);
+        CHECK(rig.a.outputs().zero());
+        break;
+      case Cut::ESTOP:
+        CHECK(rig.send(pi.e1(Mode::ESTOP)).actual_mode == m8(Mode::ESTOP));
+        CHECK(rig.a.outputs().zero());
+        break;
+      case Cut::STALE_E1:
+        rig.run(270, [&] { rig.send(pi.e2(Cmd::SEARCH)); });
+        CHECK(rig.st().actual_mode == m8(Mode::FAILSAFE));
+        break;
+      case Cut::STALE_E2:
+        rig.run(kE2TimeoutMs, [&] { rig.send(pi.autonomy()); });
+        CHECK(!(rig.st().flags & E3_VISION_FRESH));
+        break;
+    }
+    CHECK(!rig.a.guidance().launching());
+    if (cut == Cut::TAKEOVER) {
+      CHECK(rig.a.armed());
+      pi.epoch++;
+      rig.send(pi.manual_idle());
+      rig.send(pi.e2(Cmd::LOST));
+      CHECK(rig.send(pi.autonomy()).actual_mode == m8(Mode::AUTO));
+      CHECK(!rig.a.guidance().launching());
+    }
+    if (cut == Cut::STALE_E2) {
+      CHECK(rig.send(pi.e2(Cmd::LOST)).actual_mode == m8(Mode::AUTO));
+      CHECK(!rig.a.guidance().launching());
+    }
+  }
+
+  Rig airborne;
+  Pi already_flying;
+  bring_up_armed(airborne, already_flying);
+  airborne.send(already_flying.e2(Cmd::SEARCH, E2_FAN_REQUESTED, kMissingSigned, kMissingSigned,
+                                 kMissingTravel, kUnknownAge, kSourceVision, Phase::GOAL));
+  CHECK(airborne.send(already_flying.autonomy()).actual_mode == m8(Mode::AUTO));
+  CHECK(!airborne.a.guidance().launching());
 }
 
 static void test_auto_entry_pi_cycle() {
@@ -1545,11 +1683,11 @@ static void test_full_lifecycle() {
   rig.send(pi.manual_idle());
   rig.send(pi.e2(Cmd::SEARCH));
   CHECK(rig.send(pi.autonomy()).actual_mode == m8(Mode::AUTO));
-  rig.run(500, [&] {
+  rig.run(kAutoLaunchClimbMs + 500, [&] {
     rig.send(pi.autonomy());
     rig.send(pi.e2(Cmd::SEARCH));
   });
-  CHECK(rig.a.body().yaw < 0.0f);  // default-left sweep
+  CHECK(rig.a.body().yaw > 0.0f);  // default-right forward-blade sweep
   rig.run(500, [&] {
     rig.send(pi.autonomy());
     rig.send(pi.track(-600, 10));
@@ -1583,6 +1721,182 @@ static void test_full_lifecycle() {
   CHECK(rig.max_jump <= kStopSlewPerS * 0.02f + 1e-4f);
 }
 
+static void test_bno055_and_gyro_damping() {
+  // 1) Pure 12-byte BNO055 burst decoding (0x14..0x1F) + spike rejection.
+  uint8_t buf[kBnoBurstBytes] = {};
+  wri16(buf + 4, static_cast<int16_t>(25 * 16));   // GYR_Z = +25.0 deg/s (right turn)
+  wri16(buf + 6, static_cast<int16_t>(90 * 16));   // EUL_H = 90.0 deg
+  wri16(buf + 8, static_cast<int16_t>(-4 * 16));   // EUL_R = -4.0 deg
+  wri16(buf + 10, static_cast<int16_t>(2 * 16));   // EUL_P = +2.0 deg
+  ImuSample sample;
+  CHECK(decode_bno055_burst(buf, 1000, sample));
+  CHECK(sample.valid && fabsf(sample.yaw_rate_deg_s - 25.0f) < 1e-4f);
+  CHECK(fabsf(sample.heading_deg - 90.0f) < 1e-4f && fabsf(sample.roll_deg + 4.0f) < 1e-4f &&
+        fabsf(sample.pitch_deg - 2.0f) < 1e-4f);
+  // Implausible spike (>500 deg/s) rejected cleanly.
+  wri16(buf + 4, static_cast<int16_t>(600 * 16));
+  ImuSample bad;
+  CHECK(!decode_bno055_burst(buf, 1020, bad) && !bad.valid);
+
+  // 2) AutoGuidance: positive gyro yaw rate brakes positive yaw error and stops
+  // residual spin inside the +/-2 deg deadband.
+  AutoGuidance g;
+  E2Frame f;
+  f.cmd = static_cast<uint8_t>(Cmd::TRACK);
+  f.label = 1;
+  f.flags = E2_YAW_VALID | E2_FOLLOW_FRESH;
+  f.yaw_cd = 1000;  // +10 deg right
+  f.age_ms = 10;
+
+  const BodyCmd no_imu = g.update(f, true, 1000, ImuSample());
+  CHECK(!g.imu_damping_active() && no_imu.yaw > 0.15f);
+
+  ImuSample turning_right;
+  turning_right.valid = true;
+  turning_right.yaw_rate_deg_s = 20.0f;  // already spinning right at 20 deg/s
+  turning_right.sample_ms = 1020;
+  const BodyCmd with_imu = g.update(f, true, 1020, turning_right);
+  CHECK(g.imu_damping_active() && with_imu.yaw < no_imu.yaw);  // gyro brakes rightward command!
+
+  // Inside bearing deadband (yaw_cd = 50 -> +0.5 deg), active gyro still stops residual spin!
+  f.yaw_cd = 50;
+  turning_right.sample_ms = 1040;
+  const BodyCmd damp_in_deadband = g.update(f, true, 1040, turning_right);
+  CHECK(damp_in_deadband.yaw < -0.1f);
+  // Below rate deadband (0.3 deg/s) inside bearing deadband -> exact zero!
+  ImuSample quiet;
+  quiet.valid = true;
+  quiet.yaw_rate_deg_s = 0.3f;
+  quiet.sample_ms = 1060;
+  g.reset();
+  const BodyCmd settled = g.update(f, true, 1060, quiet);
+  CHECK(settled.yaw == 0.0f);
+
+  // 3) Arbiter: stale IMU sample falls back cleanly; MANUAL mode ignores IMU completely!
+  Rig rig;
+  Pi pi;
+  bring_up_armed(rig, pi);
+  turning_right.sample_ms = rig.now;
+  rig.a.set_imu(turning_right);
+  // In MANUAL with zero axes, IMU must NEVER produce motor output.
+  rig.run(100, [&] {
+    turning_right.sample_ms = rig.now;
+    rig.a.set_imu(turning_right);
+    rig.send(pi.manual(0, 0, 0, 0));
+  });
+  CHECK(rig.a.body().neutral() && rig.a.outputs().zero());
+
+#if DTR_AIRFRAME_4FAN && DTR_ESC_3D_MODE
+  // 4) MotorConditioner: crossing through the +/-deadband (want_dir == 0 for 1 tick)
+  // must STILL enforce kZeroCrossDwellMs (80 ms) and kReversalStaggerMs (40 ms).
+  MotorConditioner mc;
+  BodyCmd pos_cmd;
+  pos_cmd.up = 0.5f;
+  pos_cmd.yaw = 0.5f;
+  MotorOutputs mo = mc.step(pos_cmd, false, 1000);
+  CHECK(mo.m[MOTOR_LIFT] > 0 && mo.m[MOTOR_YAW] > 0);
+  // Both motors pass through neutral deadband at t=1020.
+  BodyCmd zero_cmd;
+  mo = mc.step(zero_cmd, false, 1020);
+  CHECK(mo.m[MOTOR_LIFT] == 0 && mo.m[MOTOR_YAW] == 0);
+  // 20 ms later (t=1040), both command opposite direction -> must dwell (0 output)!
+  BodyCmd neg_cmd;
+  neg_cmd.up = -0.5f;
+  neg_cmd.yaw = -0.5f;
+  mo = mc.step(neg_cmd, false, 1040);
+  CHECK(mo.m[MOTOR_LIFT] == 0 && mo.m[MOTOR_YAW] == 0 && mc.dwelling(MOTOR_LIFT) && mc.dwelling(MOTOR_YAW));
+  // At t=1099 (79 ms since zero at t=1020), still dwelling.
+  mo = mc.step(neg_cmd, false, 1099);
+  CHECK(mo.m[MOTOR_LIFT] == 0 && mo.m[MOTOR_YAW] == 0);
+  // At t=1100 (80 ms since zero), first motor fires while second staggers for 40 ms!
+  mo = mc.step(neg_cmd, false, 1100);
+  CHECK(mo.m[MOTOR_LIFT] < 0 && mo.m[MOTOR_YAW] == 0 && mc.dwelling(MOTOR_YAW));
+  mo = mc.step(neg_cmd, false, 1139);
+  CHECK(mo.m[MOTOR_LIFT] < 0 && mo.m[MOTOR_YAW] == 0);
+  mo = mc.step(neg_cmd, false, 1140);
+  CHECK(mo.m[MOTOR_LIFT] < 0 && mo.m[MOTOR_YAW] < 0 && !mc.dwelling(MOTOR_YAW));
+#endif
+}
+
+struct FakeBnoUart {
+  uint8_t regs[0x50] = {};
+  std::vector<uint8_t> rx;
+  size_t rx_pos = 0;
+  int active_rx = -1;
+  int active_tx = -1;
+  int required_rx = IMU_UART_RX_PIN;
+  int required_tx = IMU_UART_TX_PIN;
+  bool inject_overrun_once = false;
+
+  FakeBnoUart() {
+    regs[kBnoRegChipId] = kBnoChipIdExpected;
+    regs[kBnoRegCalibStat] = (3u << 4) | (2u << 2);
+  }
+  void end() { rx.clear(); rx_pos = 0; }
+  void begin(uint32_t, uint32_t, int rx_pin, int tx_pin) { active_rx = rx_pin; active_tx = tx_pin; }
+  void setTimeout(uint32_t) {}
+  int available() const { return static_cast<int>(rx.size() - rx_pos); }
+  int read() { return rx_pos < rx.size() ? static_cast<int>(rx[rx_pos++]) : -1; }
+  size_t write(const uint8_t* data, size_t n) {
+    rx.clear();
+    rx_pos = 0;
+    if (active_rx != required_rx || active_tx != required_tx) return n;  // wrong polarity: silent
+    if (n < 4 || data[0] != kBnoUartStart) return n;
+    if (inject_overrun_once) {
+      inject_overrun_once = false;
+      rx = {kBnoUartRespAck, kBnoUartStatusBusOverrun};
+      return n;
+    }
+    const uint8_t cmd = data[1];
+    const uint8_t reg = data[2];
+    const uint8_t len = data[3];
+    if (cmd == kBnoUartCmdWrite && n == static_cast<size_t>(4 + len) && reg + len <= sizeof(regs)) {
+      for (uint8_t i = 0; i < len; ++i) regs[reg + i] = data[4 + i];
+      rx = {kBnoUartRespAck, kBnoUartStatusWriteOk};
+    } else if (cmd == kBnoUartCmdRead && n == 4 && reg + len <= sizeof(regs)) {
+      rx.push_back(kBnoUartRespRead);
+      rx.push_back(len);
+      for (uint8_t i = 0; i < len; ++i) rx.push_back(regs[reg + i]);
+    }
+    return n;
+  }
+};
+
+static void test_bno055_uart_driver() {
+  // 1. Standard D6/D7 wiring + overrun retry + valid burst decode.
+  FakeBnoUart uart;
+  // Set GYR_Z = +20.0 deg/s (320 LSB) at 0x18..0x19, EUL_P = -5.0 deg (-80 LSB) at 0x1E..0x1F.
+  wri16(uart.regs + 0x18, 320);
+  wri16(uart.regs + 0x1E, -80);
+  Bno055UartDriver<FakeBnoUart> drv;
+  CHECK(drv.begin(uart, IMU_UART_RX_PIN, IMU_UART_TX_PIN, IMU_UART_BAUD, 100));
+  CHECK(drv.state() == ImuState::WAIT_CONFIG && !drv.pins_swapped());
+  uart.inject_overrun_once = true;  // must auto-retry on 0xEE 0x07 during configure
+  drv.poll(100 + kBnoConfigWaitMs);
+  CHECK(drv.state() == ImuState::WAIT_MODE);
+  const ImuSample s = drv.poll(100 + kBnoConfigWaitMs + kBnoModeWaitMs);
+  CHECK(drv.ready() && s.valid);
+  CHECK_NEAR(s.yaw_rate_deg_s, 20.0f, 1e-3);
+  CHECK_NEAR(s.pitch_deg, -5.0f, 1e-3);
+  CHECK(s.calib_gyro == 3 && s.calib_accel == 2);
+
+  // 2. Reversed D6/D7 wiring: first probe enters BACKOFF, next retry auto-swaps and locks on!
+  FakeBnoUart swapped_uart;
+  swapped_uart.required_rx = IMU_UART_TX_PIN;
+  swapped_uart.required_tx = IMU_UART_RX_PIN;
+  wri16(swapped_uart.regs + 0x18, -160);  // -10.0 deg/s
+  Bno055UartDriver<FakeBnoUart> drv2;
+  drv2.begin(swapped_uart, IMU_UART_RX_PIN, IMU_UART_TX_PIN, IMU_UART_BAUD, 1000);
+  CHECK(drv2.state() == ImuState::BACKOFF && !drv2.pins_swapped());
+  drv2.poll(1000 + kImuRetryMs);
+  CHECK(drv2.state() == ImuState::WAIT_CONFIG && drv2.pins_swapped());
+  drv2.poll(1000 + kImuRetryMs + kBnoConfigWaitMs);
+  CHECK(drv2.state() == ImuState::WAIT_MODE);
+  const ImuSample s2 = drv2.poll(1000 + kImuRetryMs + kBnoConfigWaitMs + kBnoModeWaitMs);
+  CHECK(drv2.ready() && s2.valid && drv2.pins_swapped());
+  CHECK_NEAR(s2.yaw_rate_deg_s, -10.0f, 1e-3);
+}
+
 int main() {
   test_golden_vectors();
   test_e1_validation();
@@ -1594,6 +1908,7 @@ int main() {
   test_arming();
   test_manual_flight();
   test_auto_and_takeover();
+  test_launch_climb_and_cutoffs();
   test_auto_entry_pi_cycle();
   test_pause_estop_failsafe();
   test_session_change_and_switch_cycle();
@@ -1601,6 +1916,8 @@ int main() {
   test_bad_frames_and_faults();
   test_wraps();
   test_full_lifecycle();
+  test_bno055_and_gyro_damping();
+  test_bno055_uart_driver();
   std::printf("flight driver unit tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -19,23 +19,23 @@ DEFAULT_BALLOON_LIMIT = 4
 
 
 def _serve(conn, shm_name, shape, factory, niceness):
-    if niceness:
-        os.nice(niceness)
     shm = shared_memory.SharedMemory(name=shm_name)
     frame = np.ndarray(shape, np.uint8, buffer=shm.buf)
+    frame.flags.writeable = False
     try:
         search = factory()
         search(np.zeros(shape, np.uint8), "balloon")  # Load and warm up before reporting ready.
+        if niceness:
+            os.nice(niceness)
         conn.send(("ready",))
         while True:
             message = conn.recv()
             if message is None:
                 break
             frame_time, phase = message
-            rgb = frame.copy()
             start = time.perf_counter()
             try:
-                detections = search(rgb, phase)
+                detections = search(frame, phase)
             except Exception as error:  # Report and keep serving; the tracker decides what to do.
                 conn.send(("error", frame_time, phase, repr(error)))
                 continue
@@ -213,13 +213,26 @@ class ModelSearch:
             cv2.setNumThreads(self.cv_threads)
         balloons = Predictor(self.balloon_model, allow_unvalidated=True, num_threads=self.num_threads)
         goals = Predictor(self.goal_model, allow_unvalidated=True, num_threads=self.num_threads)
+        # Warm up both TFLite interpreters directly; an all-black full frame yields 0 proposals.
+        for model in (balloons, goals):
+            predict = getattr(model, "predict", None)
+            meta = getattr(model, "metadata", None)
+            if callable(predict) and isinstance(meta, dict) and "size" in meta:
+                size = int(meta["size"])
+                predict(np.zeros((size, size, 3), np.uint8))
         balloon_limit = self.balloon_limit
 
         def search(rgb, phase):
             if phase == "goal":
                 found = find_goals(rgb, goals)["detections"]  # Ours and the opponent's, all shapes.
-                return [dict(label=d["label"], box=[float(v) for v in d["box"]], score=d["score"])
-                        for d in found]
+                detections = []
+                for d in found:
+                    detection = dict(label=d["label"], box=list(map(float, d["box"])),
+                                     score=d["score"])
+                    if "triangle_point_down" in d:
+                        detection["triangle_point_down"] = d["triangle_point_down"]
+                    detections.append(detection)
+                return detections
             found = observe(rgb, balloons, limit=balloon_limit, profile=GREEN_PURPLE_PROFILE)
             return [dict(label=d["label"], box=[float(v) for v in d["box"]], score=float(d["score"]))
                     for d in found["observations"] if d["accepted"] and not d["suppressed"]]

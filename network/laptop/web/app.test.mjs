@@ -6,6 +6,7 @@ import vm from 'node:vm';
 const load = async name => import('data:text/javascript;base64,' + Buffer.from(await readFile(new URL(name, import.meta.url), 'utf8')).toString('base64'));
 const {ManualStream} = await load('./manual.js');
 const mode = await load('./mode.js');
+const spatial = await load('./spatial.js');
 const source = (await readFile(new URL('./app.js', import.meta.url), 'utf8')).replace(/^import .*;\n/gm, '');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const MOTION_KEYS = ['q', 'w', 'e', 'a', 'd', 's', 'r', 'f'];
@@ -19,7 +20,7 @@ async function dashboard(opts = {}) {
   const classes = new Set();
   return {tagName, listeners: {}, children: [], attributes: {}, dataset: {}, checked: false, disabled: false, textContent: '',
    classList: {remove: c => classes.delete(c), toggle: (c, on) => (on ?? !classes.has(c)) ? classes.add(c) : classes.delete(c), contains: c => classes.has(c)},
-   addEventListener(n, f) { this.listeners[n] = f; }, setAttribute(n, v) { this.attributes[n] = String(v); },
+   addEventListener(n, f) { this.listeners[n] = f; }, setAttribute(n, v) { this.attributes[n] = String(v); }, getAttribute(n) { return this.attributes[n] ?? null; },
    append(...v) { this.children.push(...v); }, replaceChildren(...v) { this.children = v; },
    setPointerCapture() {}, elements: {namedItem: id => get('form-' + id)}};
  }
@@ -47,15 +48,15 @@ async function dashboard(opts = {}) {
    setMode(body.mode);
   },
  };
- const c = vm.createContext({ManualStream, ...mode, Date,
+ const c = vm.createContext({ManualStream, ...mode, ...spatial, Date, AbortController, AbortSignal,
   document: {getElementById: get, querySelectorAll: sel => sel === '.motion' ? motions : [], createElement: () => element(), addEventListener(n, f) { documentEvents[n] = f; }, hidden: false},
-  window: {addEventListener(n, f) { windowEvents[n] = f; }}, setTimeout() {}, setInterval() {},
+  window: {addEventListener(n, f) { windowEvents[n] = f; }}, setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 1; },
   fetch: async (path, options) => {
    requests.push([path, options]);
    if (path === '/api/manual' && opts.slowManual) await new Promise(r => manualGates.push(r));
    if (path === '/api/mode' && opts.modeReceipt) return {ok: true, json: async () => ({receipt: {status: opts.modeReceipt}})};
    if (path === '/api/state') return {ok: true, json: async () => structuredClone(state)};
-   if (path === '/api/captures') return {ok: true, json: async () => ({configured: false})};
+   if (path === '/api/captures') return {ok: true, json: async () => opts.captures ?? {configured: false}};
    const result = backend[path]?.(JSON.parse(options.body));
    if (result?.ok === false) return {ok: false, status: 409, text: async () => result.text};
    return {ok: true, json: async () => ({receipt: {status: path === '/api/manual' ? 'QUEUED_BENCH' : 'SAFETY'}})};
@@ -233,12 +234,26 @@ test('full flow: PAUSED -> RESUME -> MANUAL -> AUTO -> Space takeover -> MANUAL 
  assert.equal(d.get('mode-auto').disabled, true); assert.equal(d.get('resume').disabled, true);
 });
 
-test('Take Over click bypasses a pending held manual request', async () => {
+test('Take Over click bypasses a pending held manual request and refreshes state immediately', async () => {
  const d = await dashboard({state: {mode_requested: 'auto', telemetry: {mode: 'auto', auto_active: true, vision: null}}}); await d.poll();
  assert.ok(d.get('mode-manual').classList.contains('urgent'));
- d.get('mode-manual').onclick(); await flush();
+ d.get('mode-manual').onclick();
+ assert.equal(d.c.inspect().localRequested, 'manual');
+ await flush(); await flush();
  assert.deepEqual(d.body(d.posts('/api/mode').at(-1)), {mode: 'manual'});
- assert.equal(d.c.inspect().axes, null); assert.equal(d.c.inspect().localRequested, 'manual');
+ assert.equal(d.c.inspect().axes, null);
+ assert.equal(d.c.inspect().localRequested, null);
+ assert.equal(d.get('mode-badge').dataset.mode, 'manual');
+ assert.equal(d.c.inspect().enabled, true);
+});
+
+test('Escape key repeat does not flood or preempt Pause', async () => {
+ const d = await dashboard(); await d.poll();
+ d.key('keydown', 'Escape');
+ d.key('keydown', 'Escape', {repeat: true});
+ d.key('keydown', 'Escape', {repeat: true});
+ await flush();
+ assert.equal(d.posts('/api/pause').length, 1);
 });
 
 test('Auto request rejected while paused reports the error and clears the local request', async () => {
@@ -404,4 +419,76 @@ test('Z/X capture fan suction and blow require deadman, clear on release, and mi
  d.get('mission-captured').onclick(); await flush();
  d.get('mission-scored').onclick(); await flush();
  assert.deepEqual(d.posts('/api/captures/mission-event').map(d.body), [{event: 'captured'}, {event: 'scored'}]);
+});
+
+test('scoring goal buttons switch yellow/orange while preserving active phase', async () => {
+ const d = await dashboard({
+  captures: {configured: true, status: 'idle', lab: {ready: true, phase: 'goal', goal_color: 'yellow'}},
+  state: {telemetry: {mode: 'manual', auto_active: false, vision: {source: 'camera', ready: true, age_ms: 20, phase: 'goal', goal: 'yellow', intent: 'track', fan: false, fps: 18}}},
+ });
+ assert.equal(d.get('goal-yellow').getAttribute('aria-pressed'), 'true');
+ assert.equal(d.get('goal-orange').getAttribute('aria-pressed'), 'false');
+ d.get('goal-orange').onclick(); await flush();
+ assert.deepEqual(d.posts('/api/captures/config').map(d.body), [{phase: 'goal', goal_color: 'orange'}]);
+ // Pending state keeps Orange pressed even before Pi telemetry frame catches up.
+ assert.equal(d.get('goal-orange').getAttribute('aria-pressed'), 'true');
+ assert.equal(d.get('goal-yellow').getAttribute('aria-pressed'), 'false');
+ assert.match(d.get('goal-status').textContent, /Orange Goal/);
+ // Once Pi telemetry confirms Orange, status shows Active: Orange Goal.
+ d.state.telemetry.vision.goal = 'orange';
+ await d.poll();
+ assert.equal(d.get('goal-orange').getAttribute('aria-pressed'), 'true');
+ assert.match(d.get('goal-status').textContent, /Active: Orange Goal \(phase: goal\)/);
+});
+
+test('3D spatial map and mission timeline track target XYZ, balloon capture, and goal score', async () => {
+ // Verify 3D coordinate extraction (exact body_m + yaw/travel/elev fallback).
+ assert.deepEqual(spatial.targetPosition3D({body_m: [2.4, -0.5, 0.35]}), {fwd: 2.4, right: -0.5, up: 0.35, estimated: false, rayOnly: false});
+ const est = spatial.targetPosition3D({yaw_deg: 30, travel_m: 2.0, elev_m: 0.0});
+ assert.ok(est && est.estimated && !est.rayOnly && Math.abs(est.fwd - Math.sqrt(3)) < 0.01 && Math.abs(est.right - 1.0) < 0.01);
+
+ // Live dashboard progression: TRACK balloon -> FAN_ON (capture) -> BALLOON CAUGHT (phase=goal) -> ENTER -> SCORED (phase=balloon).
+ const d = await dashboard({
+  state: {
+   telemetry: {
+    mode: 'auto', auto_active: true,
+    vision: {
+     source: 'camera', ready: true, age_ms: 25, phase: 'balloon', goal: 'yellow', intent: 'TRACK', fan: false, fps: 20,
+     target: {label: 'green_balloon', score: 0.91, box: [120, 80, 180, 140], body_m: [2.1, -0.3, 0.4], yaw_deg: -8, elev_m: 0.4, travel_m: 2.15},
+    },
+   },
+  },
+ });
+ assert.equal(d.get('mission-banner').dataset.stage, 'track');
+ assert.match(d.get('coord-target').textContent, /Green balloon \(91%\)/);
+ assert.match(d.get('coord-xyz').textContent, /Fwd 2\.10 m · Right -0\.30 m · Up \+0\.40 m/);
+ assert.equal(d.get('caught-count').textContent, 'Caught: 0');
+
+ // Capture engaged (FAN_ON).
+ d.state.telemetry.vision.intent = 'FAN_ON';
+ d.state.telemetry.vision.fan = true;
+ await d.poll();
+ assert.equal(d.get('mission-banner').dataset.stage, 'capture');
+ assert.match(d.get('mission-headline').textContent, /CAPTURING BALLOON/);
+
+ // Balloon caught! (phase transitions balloon -> goal).
+ d.state.telemetry.vision.phase = 'goal';
+ d.state.telemetry.vision.intent = 'SEARCH';
+ d.state.telemetry.vision.target = null;
+ await d.poll();
+ assert.equal(d.get('mission-banner').dataset.stage, 'caught');
+ assert.match(d.get('mission-headline').textContent, /BALLOON CAUGHT/);
+ assert.equal(d.get('caught-count').textContent, 'Caught: 1');
+ assert.ok(d.get('mission-events').children.some(li => li.children.some(ch => /BALLOON CAUGHT/.test(ch.textContent))));
+
+ // Goal entry -> scored reset (phase transitions goal -> balloon).
+ d.state.telemetry.vision.intent = 'ENTER';
+ await d.poll();
+ assert.equal(d.get('mission-banner').dataset.stage, 'enter');
+ d.state.telemetry.vision.phase = 'balloon';
+ d.state.telemetry.vision.intent = 'SEARCH';
+ d.state.telemetry.vision.fan = false;
+ await d.poll();
+ assert.equal(d.get('scored-count').textContent, 'Scored: 1');
+ assert.ok(d.get('mission-events').children.some(li => li.children.some(ch => /GOAL SCORED/.test(ch.textContent))));
 });

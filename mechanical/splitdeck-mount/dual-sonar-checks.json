@@ -1,0 +1,131 @@
+{
+  "screwless_verified": true,
+  "screw_count": 0,
+  "dual_sonar_checks": {
+    "D": {
+      "aft_downward": {
+        "can_face_z_mm": -29.6,
+        "pcb_standoff_mm": 16.0,
+        "floor_gap_mm": 14.85,
+        "r53_margin_mm": 49.5,
+        "petg_mass_g": 3.794,
+        "retention_overlap_mm3": {
+          "sonar-aft-catches": 0.9469,
+          "echo-aft-lips": 0.8767
+        },
+        "service_drop": {
+          "start_mm": [
+            0,
+            0,
+            0
+          ],
+          "end_mm": [
+            0,
+            0,
+            -12
+          ],
+          "nominal_positions": 25,
+          "min_floor_gap_mm": 2.85
+        }
+      }
+    },
+    "E": {
+      "aft_downward": {
+        "can_face_z_mm": -29.6,
+        "pcb_standoff_mm": 16.0,
+        "floor_gap_mm": 14.85,
+        "r53_margin_mm": 49.5,
+        "petg_mass_g": 3.794,
+        "retention_overlap_mm3": {
+          "sonar-aft-catches": 0.9469,
+          "echo-aft-lips": 0.8767
+        },
+        "service_drop": {
+          "start_mm": [
+            0,
+            0,
+            0
+          ],
+          "end_mm": [
+            0,
+            0,
+            -12
+          ],
+          "nominal_positions": 25,
+          "min_floor_gap_mm": 2.85
+        }
+      },
+      "left_forward_E": {
+        "interferences_mm3": [],
+        "floor_gap_mm": 16.05,
+        "r53_margin_mm": 93.206,
+        "petg_mass_g": 2.407
+      }
+    }
+  },
+  "new_parts_cm3": {
+    "sonar-aft-down-cradle": 2.5935,
+    "echo-foot-aft": 0.3937,
+    "sonar-left-hanger-inboard": 0.7697,
+    "sonar-left-lower-key-inboard": 0.178,
+    "sonar-left-hanger-outboard": 0.7697,
+    "sonar-left-lower-key-outboard": 0.178
+  },
+  "plates": {
+    "splitdeck-dual-sonar-print-set.3mf": {
+      "part_count": 23,
+      "parts": [
+        "pi-glue-base",
+        "pi-cassette",
+        "pi-slide-latch",
+        "pi-sd-end-retainer",
+        "pi-csi-end-retainer",
+        "echo-foot",
+        "sonar-hanger-inboard",
+        "sonar-lower-key-inboard",
+        "sonar-hanger-outboard",
+        "sonar-lower-key-outboard",
+        "xiao-aft-cradle",
+        "bno055-qt-cradle",
+        "battery-trim-left-rail",
+        "battery-trim-right-rail",
+        "battery-trim-sled",
+        "camera-head-shoe",
+        "camera-deck-cantilever",
+        "camera-wedge-0",
+        "camera-crossbar-guide",
+        "rail-wire-clip-front",
+        "rail-wire-clip-aft",
+        "sonar-aft-down-cradle",
+        "echo-foot-aft"
+      ],
+      "footprint_mm": [
+        198.5,
+        172.4
+      ],
+      "petg_mass_g": 32.66,
+      "sha256": "401378c5b7d8a2c76b6350ec902fe708c2a528cf245962d5688b87858489c8c9"
+    },
+    "splitdeck-dual-sonar-alternates.3mf": {
+      "part_count": 10,
+      "parts": [
+        "camera-wedge-15",
+        "camera-nose-pad-mount",
+        "camera-rail-guide-1",
+        "camera-snap-keeper-1",
+        "camera-rail-guide-2",
+        "camera-snap-keeper-2",
+        "sonar-left-hanger-inboard",
+        "sonar-left-hanger-outboard",
+        "sonar-left-lower-key-inboard",
+        "sonar-left-lower-key-outboard"
+      ],
+      "footprint_mm": [
+        141.8,
+        69.7
+      ],
+      "petg_mass_g": 9.14,
+      "sha256": "245cef701551bf493eb212f0f2b322cf80879134092fb9d1ce46f264fe27c0b8"
+    }
+  }
+}

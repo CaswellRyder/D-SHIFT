@@ -66,7 +66,12 @@ fi
 station_pid=''
 printf '%s\n' "$$" > "$lock_dir/pid"
 child_running() {
-  [ -n "$station_pid" ] && jobs -pr | @awk@ -v wanted="$station_pid" '$1==wanted {found=1} END {exit !found}'
+  [ -n "$station_pid" ] || return 1
+  local pid
+  for pid in $(jobs -pr); do
+    [ "$pid" = "$station_pid" ] && return 0
+  done
+  return 1
 }
 cleanup() {
   status=$?
@@ -124,7 +129,7 @@ while :; do
   echo "Attempt log: $session/console.log"
   @sleep@ "$delay"
   delay=$((delay*2))
-  if [ "$delay" -gt 15 ]; then delay=15; fi
+  if [ "$delay" -gt 3 ]; then delay=3; fi
 done
 '''
     for name, path in replacements.items():

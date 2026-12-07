@@ -197,6 +197,8 @@ class Interpreter:
                 raise ValueError("Invalid tensor shape/quantization")
             self._details.append(dict(index=index, shape=shape, dtype=dtype,
                                       quantization=(quant.scale, quant.zero_point)))
+        self._input_shape = tuple(int(d) for d in self._details[0]["shape"])
+        self._input_dtype = self._details[0]["dtype"]
 
     def get_input_details(self):
         return [self._details[0]]
@@ -205,9 +207,17 @@ class Interpreter:
         return [self._details[1]]
 
     def set_tensor(self, index, values):
-        if index != 0 or values.dtype != self._details[0]["dtype"] or list(values.shape) != list(self._details[0]["shape"]):
+        try:
+            dtype = self._input_dtype
+            shape = self._input_shape
+        except AttributeError:
+            dtype = self._details[0]["dtype"]
+            shape = tuple(self._details[0]["shape"])
+            self._input_dtype, self._input_shape = dtype, shape
+        if index != 0 or values.dtype != dtype or values.shape != shape:
             raise ValueError("Native input shape/type/index mismatch")
-        values = np.ascontiguousarray(values)
+        if not values.flags.c_contiguous:
+            values = np.ascontiguousarray(values)
         self._check(self.lib.TfLiteTensorCopyFromBuffer(self._tensors[0], values.ctypes.data, values.nbytes))
 
     def invoke(self):

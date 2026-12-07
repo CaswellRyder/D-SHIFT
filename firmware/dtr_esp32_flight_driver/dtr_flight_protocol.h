@@ -99,14 +99,25 @@ inline void wr32(uint8_t* p, uint32_t v) {
   wr16(p + 2, static_cast<uint16_t>(v >> 16));
 }
 
+struct Crc8Table {
+  uint8_t entry[256] = {};
+  constexpr Crc8Table() {
+    for (unsigned i = 0; i < 256; ++i) {
+      uint8_t c = static_cast<uint8_t>(i);
+      for (int bit = 0; bit < 8; ++bit) {
+        const unsigned shifted = static_cast<unsigned>(c) << 1;
+        c = static_cast<uint8_t>((c & 0x80u) ? (shifted ^ 0x07u) : shifted);
+      }
+      entry[i] = c;
+    }
+  }
+};
+inline constexpr Crc8Table kCrc8Table{};
+
 inline uint8_t crc8(const uint8_t* data, size_t length = kCrcOffset) {
   uint8_t crc = 0;
   for (size_t i = 0; i < length; ++i) {
-    crc = static_cast<uint8_t>(crc ^ data[i]);
-    for (int bit = 0; bit < 8; ++bit) {
-      const unsigned shifted = static_cast<unsigned>(crc) << 1;
-      crc = static_cast<uint8_t>((crc & 0x80u) ? (shifted ^ 0x07u) : shifted);
-    }
+    crc = kCrc8Table.entry[crc ^ data[i]];
   }
   return crc;
 }
@@ -229,8 +240,8 @@ inline void encode_e3(const E3Frame& e, uint8_t out[kFrameSize]) {
 // caller can echo session/seq in E3.
 inline bool axis_ok(int16_t v) { return v >= -1000 && v <= 1000; }
 
-inline Reject decode_e1(const uint8_t* p, E1Frame& out) {
-  if (!header_ok(p, kMagicE1)) return Reject::BAD_FRAME;
+inline Reject decode_e1(const uint8_t* p, E1Frame& out, bool check_header = true) {
+  if (check_header && !header_ok(p, kMagicE1)) return Reject::BAD_FRAME;
   E1Frame e;
   e.session = rd32(p + 2);
   e.seq = rd16(p + 6);
@@ -271,8 +282,8 @@ inline Reject decode_e1(const uint8_t* p, E1Frame& out) {
 
 inline bool label_ok(uint8_t label) { return label <= 7 || label == kLabelNone; }
 
-inline Reject decode_e2(const uint8_t* p, E2Frame& out) {
-  if (!header_ok(p, kMagicE2)) return Reject::BAD_FRAME;
+inline Reject decode_e2(const uint8_t* p, E2Frame& out, bool check_header = true) {
+  if (check_header && !header_ok(p, kMagicE2)) return Reject::BAD_FRAME;
   E2Frame e;
   e.session = rd32(p + 2);
   e.seq = rd16(p + 6);

@@ -161,7 +161,7 @@ func (c *Captures) refresh() {
 func (c *Captures) Run(ctx context.Context) {
 	defer c.cancel()
 	c.refresh()
-	t := time.NewTicker(time.Second)
+	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	for {
 		select {
@@ -170,7 +170,12 @@ func (c *Captures) Run(ctx context.Context) {
 		case <-c.ctx.Done():
 			return
 		case <-t.C:
-			c.refresh()
+			c.mu.RLock()
+			busy := c.state.Busy
+			c.mu.RUnlock()
+			if !busy {
+				c.refresh()
+			}
 		}
 	}
 }
@@ -378,9 +383,14 @@ func (c *Captures) collectOne(id string) error {
 		return errors.New("archive integrity check failed; partial retained")
 	}
 	archive := filepath.Join(c.directory, "raw", id+".tar")
-	if existing, e := os.ReadFile(archive); e == nil {
-		sum := sha256.Sum256(existing)
-		if hex.EncodeToString(sum[:]) != digest {
+	if existingFile, e := os.Open(archive); e == nil {
+		eh := sha256.New()
+		_, copyErr := io.Copy(eh, existingFile)
+		closeErr := existingFile.Close()
+		if copyErr != nil || closeErr != nil {
+			return errors.New("existing archive read failed")
+		}
+		if hex.EncodeToString(eh.Sum(nil)) != digest {
 			return errors.New("existing archive identity conflicts")
 		}
 		os.Remove(partial)

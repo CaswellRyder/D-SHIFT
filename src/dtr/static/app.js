@@ -5,8 +5,6 @@ const capture = document.createElement("canvas");
 capture.width = 320; capture.height = 240;
 const input = capture.getContext("2d", { willReadFrequently: true });
 const policy = globalThis.DTRFramePolicy;
-const sourceCapture = document.createElement("canvas");
-const sourceInput = sourceCapture.getContext("2d");
 let config, running = false, generation = 0, timer, request, stream, session, sequence = 0;
 let fpsCap = 5, delivered = [];
 let stillImage;
@@ -83,15 +81,10 @@ function demoFrame(frame) {
 }
 function prepareSource(image, width, height) {
   const size = policy.sourceSize(width, height);
-  if (sourceCapture.width !== size.width || sourceCapture.height !== size.height) {
-    sourceCapture.width = size.width; sourceCapture.height = size.height;
-  }
-  sourceInput.clearRect(0, 0, size.width, size.height);
-  sourceInput.drawImage(image, 0, 0, size.width, size.height);
-  const fit = policy.letterbox(size.width, size.height);
+  const fit = policy.letterbox(width, height);
   // Black bars keep non-4:3 sources from distorting circles into ellipses.
   input.fillStyle = "#000"; input.fillRect(0, 0, 320, 240);
-  input.drawImage(sourceCapture, fit.x, fit.y, fit.width, fit.height);
+  input.drawImage(image, fit.x, fit.y, fit.width, fit.height);
   return { width, height, capped: size };
 }
 function draw(image, observations) {
@@ -150,14 +143,14 @@ async function tick(mode, gen, reset = false) {
     const controller = new AbortController();
     request = controller;
     const timeout = setTimeout(() => controller.abort(), 10000);
-    let response;
+    let response, result;
     try {
       response = await fetch(`/api/frame?task=${$("task").value}&session=${session}&sequence=${sequence++}&reset=${reset ? 1 : 0}`, {
         method: "POST", headers: {"Content-Type": "image/jpeg", "X-DTR-Token": config.token},
         body: blob, signal: controller.signal,
       });
+      result = await response.json();
     } finally { clearTimeout(timeout); }
-    const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Inference failed.");
     if (!running || generation !== gen) return;
     const image = await createImageBitmap(blob);

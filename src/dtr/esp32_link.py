@@ -41,6 +41,11 @@ class I2CLink(NullLink):
             try:
                 self.fd = self.opener(f"/dev/i2c-{self.bus}", os.O_RDWR)
                 self.ioctl(self.fd, 0x0703, self.address)
+                try:
+                    self.ioctl(self.fd, 0x0702, 2)  # I2C_TIMEOUT: 20 ms (10 ms units)
+                    self.ioctl(self.fd, 0x0701, 0)  # I2C_RETRIES: fail fast; next frame retries
+                except OSError:
+                    pass
             except OSError as exc:
                 return self._fail(exc, now, reopen=True)
         try:

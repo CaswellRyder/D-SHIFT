@@ -80,6 +80,7 @@ class Track:
     last_miss: float = float("-inf")  # Last miss or continuity break (jump to another blob).
     follow_start: float = float("inf")
     center_h: float | None = None
+    triangle_point_down: bool | None = None  # Orientation from the last full search.
 
     def box_at(self, when):
         """Where the track was at `when`; the oldest kept box if `when` predates it."""
@@ -123,33 +124,39 @@ class ColorTracker:
         x2, y2 = int(min(self.width, cx + half)), int(min(self.height, cy + half))
         return (x1, y1, x2, y2), (cx, cy)
 
-    def _hit(self, hsv, label, window, predicted, size, growth):
+    def _hit(self, source, label, window, predicted, size, growth, *, is_hsv=True):
         """Box of the label-colored blob nearest the predicted center, or None."""
         x1, y1, x2, y2 = window
         if x2 - x1 < 2 or y2 - y1 < 2:
             return None
-        patch = hsv[y1:y2, x1:x2]
-        mask = np.zeros(patch.shape[:2], np.uint8)
-        for lo, hi in TRACK_HSV[label]:
+        patch = source[y1:y2, x1:x2]
+        if not is_hsv:
+            patch = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+        ranges = TRACK_HSV[label]
+        mask = cv2.inRange(patch, *ranges[0])
+        for lo, hi in ranges[1:]:
             mask |= cv2.inRange(patch, lo, hi)
         count, components, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        best, best_distance = None, None
+        best, best_dist2 = None, None
+        px, py = predicted
+        min_side, max_side = size / growth, size * growth + 2
         for index in range(1, count):
             if stats[index, cv2.CC_STAT_AREA] < self.min_pixels:
                 continue
             side = max(stats[index, cv2.CC_STAT_WIDTH], stats[index, cv2.CC_STAT_HEIGHT])
-            if not size / growth <= side <= size * growth + 2:
+            if not min_side <= side <= max_side:
                 continue
-            distance = np.hypot(centroids[index][0] + x1 - predicted[0],
-                                centroids[index][1] + y1 - predicted[1])
-            if best is None or distance < best_distance:
-                best, best_distance = index, distance
+            dx = float(centroids[index][0]) + x1 - px
+            dy = float(centroids[index][1]) + y1 - py
+            dist2 = dx * dx + dy * dy
+            if best is None or dist2 < best_dist2:
+                best, best_dist2 = index, dist2
         if best is None:
             return None
-        self._hit_distance = float(best_distance)
+        self._hit_distance = float(math.sqrt(best_dist2))
         bx, by, bw, bh = stats[best, :4]
         mid, band = int(bx + bw // 2), max(1, round(0.05 * bw))
-        rows = np.flatnonzero(np.any(components[:, max(0, mid-band):mid+band+1] == best, axis=1))
+        rows = np.flatnonzero(np.any(components[by:by+bh, max(0, mid-band):mid+band+1] == best, axis=1))
         self._center_h = float(rows[-1] - rows[0] + 1) if len(rows) else float(bh)
         return [float(x1 + bx), float(y1 + by), float(x1 + bx + bw), float(y1 + by + bh)]
 
@@ -159,15 +166,19 @@ class ColorTracker:
             raise ValueError("Frame size does not match the tracker")
         dt = 0.0 if self.last_update is None else max(0.0, now - self.last_update)
         self.last_update = now
-        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV) if self.tracks else None
+        if not self.tracks:
+            return []
+        windows = [self._window(track, dt) for track in self.tracks]
+        roi_area = sum(max(0, w[0][2] - w[0][0]) * max(0, w[0][3] - w[0][1]) for w in windows)
+        use_full_hsv = roi_area >= 0.5 * self.width * self.height
+        source = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV) if use_full_hsv else rgb
         kept = []
-        for track in self.tracks:
-            window, predicted = self._window(track, dt)
+        for track, (window, predicted) in zip(self.tracks, windows):
             size = max(track.box[2] - track.box[0], track.box[3] - track.box[1])
             # Allow more scale change after misses (e.g. a snap to a late, smaller box);
             # Mission still refuses to act on growth the full search has not confirmed.
             growth = self.max_growth * (1 + 0.25 * track.misses)
-            box = self._hit(hsv, track.label, window, predicted, size, growth)
+            box = self._hit(source, track.label, window, predicted, size, growth, is_hsv=use_full_hsv)
             if box is None:
                 track.misses += 1
                 track.last_miss = now
@@ -215,6 +226,9 @@ class ColorTracker:
             if frame_time < best.confirmed:
                 continue  # A newer search result already confirmed or corrected this track.
             # A newer full search may revise a goal's shape; one hoop keeps one track.
+            orientation = det.get("triangle_point_down")
+            if best.label != det["label"] or orientation is not None:
+                best.triangle_point_down = orientation
             best.label = det["label"]
             # Compare width and height separately: a box can swell along one axis only.
             ratio = max(max(a, b) / max(min(a, b), 1)
@@ -240,7 +254,9 @@ class ColorTracker:
             box = [float(v) for v in det["box"]]
             # Start where the object was; widened windows re-find it in the next frames.
             track = Track(self.next_id, det["label"], box, confirmed=frame_time, seen=frame_time,
-                          score=float(det.get("score", 0.0)), misses=1, follow_start=now, confirmed_wh=dims(box), center_h=box[3]-box[1])
+                          score=float(det.get("score", 0.0)), misses=1, follow_start=now,
+                          confirmed_wh=dims(box), center_h=box[3]-box[1],
+                          triangle_point_down=det.get("triangle_point_down"))
             track.history.append((frame_time, list(box)))
             self.tracks.append(track)
             self.next_id += 1
@@ -262,12 +278,22 @@ class MissionConfig:
     fresh_s: float = 0.8  # FAN_ON / ENTER need a full-search confirmation this recent.
     follow_s: float = 2.5
     lost_s: float = 2.0  # Send LOST (hold) this long after losing the target, then SEARCH.
-    enter_commit_s: float = 3.0  # Keep ENTER this long after the gate last passed (hoop clips/leaves view).
+    enter_commit_s: float = 3.0  # Allow time for the controller's pass-through and ejection.
     fan_size: float = 0.30  # Balloon width / frame width to trigger FAN_ON (provisional).
     enter_size: float = 0.45  # Square width / frame width; other goal widths scale this gate.
     centered: float = 0.25  # |x| and |y| limit for FAN_ON / ENTER.
+    funnel_half_width_m: float = 0.18
+    funnel_bottom_m: float = -0.080
+    funnel_top_m: float = 0.156
     max_growth: float = 1.5  # Current side / full-search side limit for FAN_ON / ENTER.
-    capture_timeout_s: float = 4.0  # No `captured` event in time: back to balloon.
+    capture_timeout_s: float = 4.0  # Limit an unconfirmed capture attempt.
+    auto_capture: bool = True
+    capture_min_dwell_s: float = 1.6
+    capture_confirm_s: float = 2.4
+    capture_close_size: float = 0.25
+    capture_miss_size: float = 0.14
+    capture_miss_s: float = 1.5
+    auto_score_reset: bool = True
 
 
 class Mission:
@@ -284,7 +310,8 @@ class Mission:
         self.width, self.height = width, height
         self.set_goal_color(goal_color)
         self.phase, self.fan, self.seq = "balloon", False, 0
-        self.last_target_at, self.capture_started = None, None
+        self.last_target_at = None
+        self._clear_capture()
         self.selected_track_id = None
 
     def set_goal_color(self, color):
@@ -300,6 +327,38 @@ class Mission:
         self.phase, self.last_target_at = phase, None
         self.last_description, self.last_cmd, self.search_dir = None, None, 0
         self.enter_at, self.enter_track_id = None, None
+        self._clear_capture()
+
+    def _clear_capture(self):
+        self.capture_started = None
+        self.capture_track_id = self.capture_label = None
+        self.capture_last_close_at = self.capture_miss_since = None
+
+    def _observe_capture(self, track, target, now):
+        c = self.config
+        if now > self.capture_started + c.capture_timeout_s:
+            self.capture_failed()
+            return
+        if track is None:
+            self.capture_miss_since = None
+        else:
+            width = (track.box[2] - track.box[0]) / self.width
+            close = (track.id == self.capture_track_id and width >= c.capture_close_size
+                     and self.freshness(target, track))
+            self.capture_last_close_at = now if close else None
+            if width >= c.capture_miss_size:
+                self.capture_miss_since = None
+            elif self.capture_miss_since is None:
+                self.capture_miss_since = now
+
+        if (self.capture_last_close_at is not None
+                and now >= self.capture_started + c.capture_min_dwell_s
+                and (track is None or now >= self.capture_started + c.capture_confirm_s)):
+            self.captured()
+        elif ((self.capture_miss_since is not None
+               and now >= self.capture_miss_since + c.capture_miss_s)
+              or now >= self.capture_started + c.capture_timeout_s):
+            self.capture_failed()
 
     def captured(self):
         if self.phase in ("balloon", "capture"):
@@ -329,7 +388,13 @@ class Mission:
             # balloon's vertical extent reads short. Its width, scaled to height
             # by the measured shape, is the steadier cue: take the larger.
             height = max(height or 0.0, y2 - y1, (x2 - x1) * size["height_m"] / size["width_m"])
-        vector = self.vector.vector_for(track.label, track.box, height) or {}
+        orientation = track.triangle_point_down
+        if orientation is None:
+            vector = self.vector.vector_for(track.label, track.box, height)
+        else:
+            vector = self.vector.vector_for(track.label, track.box, height,
+                                            triangle_point_down=orientation)
+        vector = vector or {}
         return dict(**{k: round(vector[k], digits) if k in vector else None
                        for k, digits in (("yaw_deg", 1), ("elev_m", 2), ("travel_m", 2))},
                     label=track.label,
@@ -358,8 +423,21 @@ class Mission:
         else:
             # Use the measured width, not the rounded telemetry value, at the size gate.
             near = (track.box[2] - track.box[0]) / self.width >= size_limit
-        return (grown and self.freshness(target, track) and near
-                and abs(target["x"]) <= c.centered and abs(target["y"]) <= c.centered)
+        if not (grown and self.freshness(target, track) and near):
+            return False
+        if getattr(self.vector, "mount", None) is None:
+            return abs(target["x"]) <= c.centered and abs(target["y"]) <= c.centered
+        yaw, up, travel = (target[key] for key in ("yaw_deg", "elev_m", "travel_m"))
+        if yaw is None or up is None or travel is None:
+            return False
+        distance = travel - self.vector.PASS_THROUGH_MARGIN_M
+        right = math.sin(math.radians(yaw)) * distance
+        if distance <= 0.0 or abs(right) > c.funnel_half_width_m:
+            return False
+        if range_limit is None:
+            return c.funnel_bottom_m <= up <= c.funnel_top_m
+        # The estimated goal opening must meet the forward funnel envelope.
+        return abs(up) <= (c.funnel_top_m - c.funnel_bottom_m) / 2
 
     def _best(self, tracks, labels, now):
         found = [t for t in tracks if t.label in labels and t.misses == 0]
@@ -372,45 +450,59 @@ class Mission:
         return max(found, key=lambda t: (t.box[2] - t.box[0], t.confirmed))
 
     def _committed(self, now):
-        return self.enter_at is not None and now - self.enter_at < self.config.enter_commit_s
+        return self.enter_at is not None and now < self.enter_at + self.config.enter_commit_s
 
     def step(self, tracks, now):
         c = self.config
         cmd, target = None, None
         self.selected_track_id = None
+        if (self.phase == "goal" and c.auto_score_reset
+                and self.enter_at is not None and not self._committed(now)):
+            self.scored()
+            tracks = ()
         if self.phase in ("balloon", "capture"):
-            track = self._best(tracks, BALLOON_LABELS, now)
+            if self.phase == "capture" and c.auto_capture:
+                active = next((t for t in tracks if t.id == self.capture_track_id and t.misses == 0), None)
+                track = active or self._best(tracks, (self.capture_label,), now)
+            else:
+                track = self._best(tracks, BALLOON_LABELS, now)
             target = self.describe(track, now) if track else None
             self.selected_track_id = track.id if track else None
             if self.phase == "capture":
-                # `fan` stays on as state; the command still needs a ready target.
-                if now - self.capture_started > c.capture_timeout_s:
+                if c.auto_capture:
+                    self._observe_capture(track, target, now)
+                    if self.phase == "capture":
+                        cmd = "FAN_ON"
+                    else:
+                        self.selected_track_id, target = None, None
+                elif now > self.capture_started + c.capture_timeout_s:
                     self.capture_failed()
+                    self.selected_track_id, target = None, None
                 elif target and self._ready(target, track, c.fan_size):
                     cmd = "FAN_ON"
             elif target and self._ready(target, track, c.fan_size):
-                self.fan, self.capture_started, cmd = True, now, "FAN_ON"
                 self._enter("capture")
+                self.fan, self.capture_started, cmd = True, now, "FAN_ON"
+                self.capture_track_id, self.capture_label = track.id, track.label
+                if (track.box[2] - track.box[0]) / self.width >= c.capture_close_size:
+                    self.capture_last_close_at = now
         else:
             committed = self._committed(now)
             # A pass-through stays bound to the hoop that passed the gate.
             held = next((t for t in tracks if t.id == self.enter_track_id and t.misses == 0),
                         None) if committed else None
-            ours = held or self._best(tracks, LABELS_BY_COLOR[self.goal_color], now)
+            ours = held if committed else self._best(tracks, LABELS_BY_COLOR[self.goal_color], now)
             if ours:
-                candidate = self.describe(ours, now)
-                # Every shape enters at the range where a square spans enter_size of the frame.
-                range_limit = (self.target_sizes[f"{self.goal_color}_square"]["width_m"]
-                               / (c.enter_size * self.width))
-                # Up close the committed hoop clips and swells past the gate; stay committed.
-                ready = self._ready(candidate, ours, range_limit=range_limit)
-                if ready:
-                    self.enter_at, self.enter_track_id, committed = now, ours.id, True
-                if ready or ours is held or not committed:
-                    self.selected_track_id = ours.id
-                    target = candidate
-                    cmd = "ENTER" if ready or ours is held else "TRACK"
-                # Otherwise the committed hoop is out of view: keep its frozen ENTER below.
+                self.selected_track_id = ours.id
+                target = self.describe(ours, now)
+                if not committed or not c.auto_score_reset:
+                    # Every shape uses the range where a square spans enter_size of the frame.
+                    range_limit = (self.target_sizes[f"{self.goal_color}_square"]["width_m"]
+                                   / (c.enter_size * self.width))
+                    if self._ready(target, ours, range_limit=range_limit):
+                        self.enter_at, self.enter_track_id, committed = now, ours.id, True
+                cmd = "ENTER" if committed else "TRACK"
+            # A missing committed hoop keeps its frozen ENTER below.
             if target is None and not committed:
                 selected = self._best(tracks, tuple(label for label in GOAL_LABELS
                                       if label not in LABELS_BY_COLOR[self.goal_color]), now)

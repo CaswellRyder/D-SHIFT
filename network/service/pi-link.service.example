@@ -1,15 +1,24 @@
 [Unit]
 Description=DTR bench radio link and Wi-Fi navigation page
-After=NetworkManager.service
+After=NetworkManager.service dtr-hotspot-boot.service
 Wants=NetworkManager.service
 
 [Service]
 Type=simple
 User=pacman
 WorkingDirectory=/home/pacman/dtr-ground-station
+Environment=GOMEMLIMIT=24MiB
+Environment=GOGC=100
+Environment=GOMAXPROCS=2
+Nice=-10
+OOMScoreAdjust=-500
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+MemoryAccounting=yes
+CPUAccounting=yes
 ExecStart=/bin/sh /home/pacman/dtr-ground-station/start-pi-link.sh
 Restart=on-failure
-RestartSec=5
+RestartSec=2
 TimeoutStopSec=10
 UMask=0077
 NoNewPrivileges=true

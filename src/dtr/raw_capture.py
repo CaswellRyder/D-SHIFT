@@ -29,6 +29,44 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+class _MemoryReader:
+    """Zero-copy read-only binary stream over a contiguous buffer."""
+
+    def __init__(self, view):
+        self._view = view
+        self._pos = 0
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            chunk = self._view[self._pos:]
+            self._pos = len(self._view)
+            return chunk
+        end = min(self._pos + size, len(self._view))
+        chunk = self._view[self._pos:end]
+        self._pos = end
+        return chunk
+
+
+class _HashingWriter:
+    """Pass-through writer that hashes and counts bytes while streaming to disk."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.hasher = hashlib.sha256()
+        self.bytes_written = 0
+
+    def write(self, data):
+        self.hasher.update(data)
+        self.bytes_written += len(data)
+        return self.stream.write(data)
+
+    def flush(self):
+        return self.stream.flush()
+
+    def tell(self):
+        return self.bytes_written
+
+
 def spool_capture(capture, root, identities, *, publish=True):
     if capture.state != 'exporting' or not capture.frames or not ID.fullmatch(capture.id):
         raise ValueError('Only finished captures can be spooled')
@@ -38,26 +76,30 @@ def spool_capture(capture, root, identities, *, publish=True):
     manifest = dict(schema=SCHEMA, id=capture.id, metadata=capture.metadata,
                     identities=identities, started=capture.started, finished_at=capture.finished_at,
                     duration_s=capture.duration_s, events=capture.events, frames=[])
+    contiguous_views = []
     for index, (rgb, row) in enumerate(capture.frames):
         if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
             raise ValueError('Expected RGB uint8 frames')
-        raw = rgb.tobytes()
+        view = memoryview(np.ascontiguousarray(rgb)).cast('B')
+        contiguous_views.append(view)
         manifest['frames'].append(dict(path=f'frames/{index:04d}.rgb', shape=list(rgb.shape),
-                                      bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(), row=row))
+                                      bytes=len(view), sha256=hashlib.sha256(view).hexdigest(), row=row))
     encoded = json.dumps(manifest, allow_nan=False).encode()
     if len(encoded) > MAX_MANIFEST or sum(f['bytes'] for f in manifest['frames']) > MAX_RGB:
         raise ValueError('Raw capture exceeds bounds')
-    with tarfile.open(pending, 'w') as archive:
-        member = tarfile.TarInfo('manifest.json')
-        member.size = len(encoded)
-        archive.addfile(member, io.BytesIO(encoded))
-        for frame, (rgb, _) in zip(manifest['frames'], capture.frames):
-            member = tarfile.TarInfo(frame['path'])
-            member.size = frame['bytes']
-            archive.addfile(member, io.BytesIO(rgb.tobytes()))
+    with pending.open('wb') as raw_file:
+        writer = _HashingWriter(raw_file)
+        with tarfile.open(fileobj=writer, mode='w') as archive:
+            member = tarfile.TarInfo('manifest.json')
+            member.size = len(encoded)
+            archive.addfile(member, io.BytesIO(encoded))
+            for frame, view in zip(manifest['frames'], contiguous_views):
+                member = tarfile.TarInfo(frame['path'])
+                member.size = frame['bytes']
+                archive.addfile(member, _MemoryReader(view))
     final = folder / 'capture.tar'
     pending.rename(final)
-    result = dict(id=capture.id, bytes=final.stat().st_size, sha256=digest(final),
+    result = dict(id=capture.id, bytes=writer.bytes_written, sha256=writer.hasher.hexdigest(),
                   frames=len(capture.frames), created_at=capture.metadata['created_at'],
                   source=identities['source'])
     (folder / 'raw-summary.json').write_text(json.dumps(result, allow_nan=False))

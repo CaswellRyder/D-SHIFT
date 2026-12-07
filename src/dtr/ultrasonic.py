@@ -29,6 +29,7 @@ MIN_VALID_CM = 2.0
 MAX_VALID_CM = 400.0
 MIN_PULSE_US = int(MIN_VALID_CM * 2.0 / SPEED_OF_SOUND_CM_PER_US)  # ~116 us
 MAX_PULSE_US = 25000  # ~428 cm; beyond HC-SR04 reliable echo window
+FRAME_LOOKBACK_ATTEMPTS = 64
 
 
 def pulse_us_to_cm(pulse_us: float) -> float | None:
@@ -42,6 +43,15 @@ def pulse_us_to_cm(pulse_us: float) -> float | None:
 
 
 @dataclass(frozen=True)
+class RangeEcho:
+    sample: int
+    time: float
+    range_cm: float | None
+    raw_cm: float
+    timeouts: int
+
+
+@dataclass(frozen=True)
 class RangeReading:
     range_cm: float | None
     raw_cm: float | None
@@ -51,6 +61,8 @@ class RangeReading:
     timeouts: int
     healthy: bool
     source: str = "hcsr04"
+    recent_echoes: tuple[RangeEcho, ...] | None = None
+    max_age_s: float | None = None
 
     def to_dict(self) -> dict:
         return dict(
@@ -78,52 +90,60 @@ class UltrasonicFilter:
         self.max_age_s = float(max_age_s)
         self.min_cm = float(min_cm)
         self.max_cm = float(max_cm)
-        self._buf: deque[tuple[float, float]] = deque(maxlen=self.window)
-        self._last_raw_cm: float | None = None
-        self._last_valid_at: float | None = None
+        # Camera work can overlap newer sensor attempts. Keep the lookback
+        # independent of the median window, which applies at the frame time.
+        self._attempts: deque[tuple[float, int, int]] = deque(maxlen=FRAME_LOOKBACK_ATTEMPTS)
+        self._echoes: deque[RangeEcho] = deque(maxlen=self.window + FRAME_LOOKBACK_ATTEMPTS)
         self._samples = 0
         self._timeouts = 0
 
     def reset(self) -> None:
-        self._buf.clear()
-        self._last_raw_cm = None
-        self._last_valid_at = None
+        self._echoes.clear()
 
     def observe_pulse_us(self, pulse_us: float | None, now: float) -> float | None:
         """Record one raw echo duration in microseconds (or None on timeout)."""
-        if pulse_us is None:
-            self._timeouts += 1
-            return None
-        cm = pulse_us_to_cm(pulse_us)
+        stamp = float(now)
+        cm = pulse_us_to_cm(pulse_us) if pulse_us is not None else None
         if cm is None or cm < self.min_cm or cm > self.max_cm:
             self._timeouts += 1
+            self._attempts.append((stamp, self._samples, self._timeouts))
             return None
         self._samples += 1
-        self._last_raw_cm = cm
-        self._last_valid_at = float(now)
-        self._buf.append((float(now), cm))
-        return self.median_cm(now)
+        self._attempts.append((stamp, self._samples, self._timeouts))
+        distances = [echo.raw_cm for echo in self._echo_window(stamp)
+                     if stamp - echo.time <= self.max_age_s]
+        distances.append(cm)
+        median = float(statistics.median(distances[-self.window:]))
+        self._echoes.append(RangeEcho(self._samples, stamp, median, cm, self._timeouts))
+        return median
+
+    def sample_watermark(self) -> int:
+        return self._samples
 
     def median_cm(self, now: float) -> float | None:
-        cutoff = float(now) - self.max_age_s
-        recent = [cm for stamp, cm in self._buf if stamp >= cutoff and stamp <= now + 1e-6]
-        if not recent:
-            return None
-        return float(statistics.median(recent))
+        return self.snapshot(now).range_cm
+
+    def _echo_window(self, now: float) -> list[RangeEcho]:
+        return [echo for echo in self._echoes if echo.time <= now][-self.window:]
 
     def snapshot(self, now: float, healthy: bool = True, source: str = "hcsr04") -> RangeReading:
-        med = self.median_cm(now)
-        age_ms = None if self._last_valid_at is None else max(0.0, (now - self._last_valid_at) * 1000.0)
-        fresh = healthy and med is not None and age_ms is not None and age_ms <= self.max_age_s * 1000.0
+        attempt = next((item for item in reversed(self._attempts) if item[0] <= now), None)
+        samples, timeouts = attempt[1:] if attempt is not None else (0, 0)
+        echoes = [echo for echo in self._echoes if echo.time <= now] if attempt is not None else []
+        age_ms = (now - echoes[-1].time) * 1000.0 if echoes else None
+        recent = tuple(echo for echo in echoes if now - echo.time <= self.max_age_s)
+        fresh = healthy and bool(recent)
         return RangeReading(
-            range_cm=med if fresh else None,
-            raw_cm=self._last_raw_cm if fresh else None,
+            range_cm=float(statistics.median(echo.raw_cm for echo in recent[-self.window:])) if fresh else None,
+            raw_cm=recent[-1].raw_cm if fresh else None,
             age_ms=age_ms,
             fresh=fresh,
-            samples=self._samples,
-            timeouts=self._timeouts,
+            samples=samples,
+            timeouts=timeouts,
             healthy=healthy,
             source=source,
+            recent_echoes=recent,
+            max_age_s=self.max_age_s,
         )
 
 
@@ -145,58 +165,95 @@ class CaptureProximityGate:
         self.min_cm = float(min_cm)
         self.required_hits = int(required_hits)
         self.max_balloon_absence_s = float(max_balloon_absence_s)
-        self._hits = 0
+        self._hit_times: deque[float] = deque(maxlen=self.required_hits)
         self._last_balloon_seen: float | None = None
         self._last_samples: int | None = None
         self._last_timeouts: int | None = None
-        self._min_samples_after_reset: int = 0
+        self._sighting_started_at = float("-inf")
+        self._last_unavailable_at = float("-inf")
 
     def reset(self, last_samples: int | None = None) -> None:
-        self._hits = 0
+        self._hit_times.clear()
         self._last_balloon_seen = None
+        self._last_timeouts = None
         if last_samples is not None:
-            val = max(0, int(last_samples))
-            self._min_samples_after_reset = val
-            self._last_samples = val
+            self._last_samples = max(self._last_samples or 0, last_samples)
 
-    def update(self, phase: str, balloon_visible: bool, reading: RangeReading | None, now: float) -> bool:
+    def start_capture(self, sample_watermark: int) -> None:
+        """Exclude live echoes recorded before capture entry completed."""
+        self._hit_times.clear()
+        self._last_samples = max(self._last_samples or 0, sample_watermark)
+
+    def update(self, phase: str, balloon_visible: bool, reading: RangeReading | None, now: float,
+               *, capture_started_at: float | None = None) -> bool:
         if balloon_visible:
+            if (self._last_balloon_seen is None
+                    or now - self._last_balloon_seen > self.max_balloon_absence_s):
+                self._sighting_started_at = now
+                self._hit_times.clear()
             self._last_balloon_seen = float(now)
-        if phase != "capture":
-            self._hits = 0
-            if reading is not None:
-                self._last_samples = reading.samples
-                self._last_timeouts = reading.timeouts
+        if reading is None:
+            self._hit_times.clear()
+            self._last_unavailable_at = now
             return False
-        if (reading is None or not reading.fresh or reading.range_cm is None
-                or self._last_balloon_seen is None
-                or now - self._last_balloon_seen > self.max_balloon_absence_s):
-            self._hits = 0
-            if reading is not None:
-                self._last_samples = reading.samples
-                self._last_timeouts = reading.timeouts
-            return False
-        if reading.samples <= self._min_samples_after_reset:
-            self._hits = 0
-            self._last_samples = reading.samples
-            self._last_timeouts = reading.timeouts
-            return False
-        if self._last_samples is not None and reading.samples <= self._last_samples:
-            if self._last_timeouts is not None and reading.timeouts > self._last_timeouts:
-                self._hits = 0
-                self._last_timeouts = reading.timeouts
-            return False
+
+        last_samples = self._last_samples or 0
         prev_timeouts = self._last_timeouts
-        self._last_samples = reading.samples
+        self._last_samples = max(last_samples, reading.samples)
         self._last_timeouts = reading.timeouts
-        if prev_timeouts is not None and reading.timeouts > prev_timeouts:
-            self._hits = 0
-        raw_ok = reading.raw_cm is None or (self.min_cm <= reading.raw_cm <= self.threshold_cm)
-        if self.min_cm <= reading.range_cm <= self.threshold_cm and raw_ok:
-            self._hits += 1
-        else:
-            self._hits = 0
-        return self._hits >= self.required_hits
+        if (phase != "capture" or not reading.healthy or not reading.fresh
+                or not self._close(reading.range_cm)
+                or self._last_balloon_seen is None
+                or not 0 <= now - self._last_balloon_seen <= self.max_balloon_absence_s):
+            self._hit_times.clear()
+            return False
+
+        if prev_timeouts is not None and reading.timeouts != prev_timeouts:
+            self._hit_times.clear()
+        if reading.samples <= last_samples:
+            return False
+
+        if reading.max_age_s is not None:
+            while self._hit_times and now - self._hit_times[0] > reading.max_age_s:
+                self._hit_times.popleft()
+
+        echoes = reading.recent_echoes
+        if echoes is None:
+            # A snapshot without history can substantiate only its newest echo.
+            if prev_timeouts is not None and reading.timeouts != prev_timeouts:
+                return False  # The relative order of the echo and timeout is unknown.
+            if reading.age_ms is None or not math.isfinite(reading.age_ms) or reading.age_ms < 0:
+                self._hit_times.clear()
+                return False
+            raw_cm = reading.raw_cm
+            echoes = (RangeEcho(reading.samples, now - reading.age_ms / 1000.0,
+                                reading.range_cm, raw_cm, reading.timeouts),)
+        if (not echoes or echoes[-1].sample != reading.samples
+                or echoes[-1].timeouts != reading.timeouts):
+            # The last attempt failed even if the previous median is still fresh.
+            self._hit_times.clear()
+            return False
+        min_echo_time = self._last_unavailable_at
+        if capture_started_at is not None:
+            min_echo_time = max(min_echo_time, capture_started_at)
+        for echo in echoes:
+            if echo.sample <= last_samples:
+                continue
+            if echo.sample != last_samples + 1:
+                self._hit_times.clear()
+            last_samples = echo.sample
+            if (echo.timeouts != reading.timeouts
+                    or echo.time < self._sighting_started_at
+                    or not min_echo_time < echo.time <= now
+                    or not self._close(echo.range_cm)
+                    or not self._close(echo.raw_cm)):
+                self._hit_times.clear()
+            else:
+                self._hit_times.append(echo.time)
+        return len(self._hit_times) == self.required_hits
+
+    def _close(self, cm: float | None) -> bool:
+        return cm is not None and self.min_cm <= cm <= self.threshold_cm
 
 
 class PigpioHCSR04:
@@ -214,11 +271,16 @@ class PigpioHCSR04:
         self.host, self.port = host, int(port)
         self.filter = UltrasonicFilter(window=window, max_age_s=max_age_s)
         self._lock = threading.Lock()
+        self._edge_lock = threading.Lock()
         self._pi = None
         self._cb = None
+        self._ping_seq = 0
         self._rise_tick: int | None = None
+        self._rise_seq = -1
         self._echo_event = threading.Event()
+        self._stop_event = threading.Event()
         self._echo_pulse_us: int | None = None
+        self._echo_seq = -1
         self._running = False
         self._healthy = False
         self._error: str | None = None
@@ -242,6 +304,7 @@ class PigpioHCSR04:
         pi.write(self.trig_gpio, 0)
         pi.set_mode(self.echo_gpio, pigpio.INPUT)
         self._cb = pi.callback(self.echo_gpio, pigpio.EITHER_EDGE, self._on_edge)
+        self._stop_event.clear()
         self._running = True
         self._healthy = True
         self._error = None
@@ -250,39 +313,61 @@ class PigpioHCSR04:
         return True
 
     def _on_edge(self, _gpio: int, level: int, tick: int) -> None:
-        if level == 1:
-            self._rise_tick = tick
-        elif level == 0 and self._rise_tick is not None:
-            pulse_us = self._pigpio.tickDiff(self._rise_tick, tick)
-            self._rise_tick = None
-            self._echo_pulse_us = int(pulse_us)
-            self._echo_event.set()
+        with self._edge_lock:
+            seq = self._ping_seq
+            if level == 1:
+                self._rise_tick = tick
+                self._rise_seq = seq
+            elif level == 0 and self._rise_tick is not None and self._rise_seq == seq:
+                pulse_us = self._pigpio.tickDiff(self._rise_tick, tick)
+                self._rise_tick = None
+                self._rise_seq = -1
+                self._echo_pulse_us = int(pulse_us)
+                self._echo_seq = seq
+                self._echo_event.set()
 
     def _loop(self) -> None:
         while self._running:
             started = time.monotonic()
-            self._rise_tick = None
-            self._echo_pulse_us = None
-            self._echo_event.clear()
+            with self._edge_lock:
+                self._ping_seq += 1
+                seq = self._ping_seq
+                self._rise_tick = None
+                self._rise_seq = -1
+                self._echo_pulse_us = None
+                self._echo_seq = -1
+                self._echo_event.clear()
             try:
                 self._pi.gpio_trigger(self.trig_gpio, 10, 1)
                 got = self._echo_event.wait(timeout=0.03)
-                pulse = self._echo_pulse_us if got else None
+                if not self._running:
+                    break
+                with self._edge_lock:
+                    pulse = self._echo_pulse_us if (got and self._echo_seq == seq) else None
                 with self._lock:
+                    self._healthy = True
+                    self._error = None
                     self.filter.observe_pulse_us(pulse, time.monotonic())
             except Exception as exc:
                 with self._lock:
                     self._healthy = False
                     self._error = f"{type(exc).__name__}: {exc}"
-                break
+                if self._stop_event.wait(0.25):
+                    break
+                continue
             sleep_s = self.period_s - (time.monotonic() - started)
-            if sleep_s > 0:
-                time.sleep(sleep_s)
+            if sleep_s > 0 and self._stop_event.wait(sleep_s):
+                break
 
     def snapshot(self, now: float | None = None) -> RangeReading:
         now = time.monotonic() if now is None else now
         with self._lock:
             return self.filter.snapshot(now, healthy=self._healthy, source="hcsr04_pigpio")
+
+    def sample_watermark(self) -> int:
+        """Read the cumulative valid count at the live mission transition."""
+        with self._lock:
+            return self.filter.sample_watermark()
 
     @property
     def error(self) -> str | None:
@@ -291,6 +376,8 @@ class PigpioHCSR04:
 
     def close(self) -> None:
         self._running = False
+        self._stop_event.set()
+        self._echo_event.set()
         if self._thread is not None:
             self._thread.join(timeout=0.5)
             self._thread = None

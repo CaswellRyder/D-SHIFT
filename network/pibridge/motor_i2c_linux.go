@@ -32,6 +32,8 @@ func OpenMotorLink(bus int, addr uint8) (*MotorLink, error) {
 	link, err := newMotorLink(f)
 	if err != nil {
 		f.Close()
+		return nil, err
 	}
-	return link, err
+	link.readSettle = motorDefaultReadSettle
+	return link, nil
 }

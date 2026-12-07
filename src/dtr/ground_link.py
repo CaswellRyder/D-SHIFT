@@ -279,18 +279,15 @@ class Receiver:
     def handle(self, wire: bytes, source: Address) -> bytes | None:
         try:
             source = source_endpoint(source)
-        except (ValueError, OSError):
+            packet = decode(self.key, wire)
+        except (ValueError, OSError, ProtocolError):
+            return None
+        kind, payload = packet["type"], packet["payload"]
+        if not _payload(kind, payload):
             return None
         with self._lock:
             now = self._now()
             self._poll(now)
-            try:
-                packet = decode(self.key, wire)
-            except ProtocolError:
-                return None
-            kind, payload = packet["type"], packet["payload"]
-            if not _payload(kind, payload):
-                return None
             if kind == "hello":
                 if packet["session"] or packet["seq"] != 0 or packet["echo_tick"] != 0:
                     return None
@@ -568,13 +565,17 @@ def _receive_cli(args: argparse.Namespace, key: bytes) -> None:
         def write_events() -> None:
             try:
                 while not stop.is_set():
-                    for event in receiver.drain_events():
+                    events = receiver.drain_events()
+                    if events:
+                        for event in events:
+                            log.write(canonical(event).decode("ascii") + "\n")
+                        log.flush()
+                    stop.wait(0.02)
+                events = receiver.drain_events()
+                if events:
+                    for event in events:
                         log.write(canonical(event).decode("ascii") + "\n")
                     log.flush()
-                    stop.wait(0.02)
-                for event in receiver.drain_events():
-                    log.write(canonical(event).decode("ascii") + "\n")
-                log.flush()
             except Exception as exc:
                 errors.append(exc)
                 stop.set()

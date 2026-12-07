@@ -217,6 +217,9 @@ def consolidate_rims(candidates, conservative=False):
     return kept
 
 
+_MORPH_KERNELS = {k: np.ones((k, k), np.uint8) for k in (3, 5, 9)}
+
+
 def proposals(rgb, task, limit=DEFAULT_LIMIT, min_area=6, profile=DEFAULT_PROFILE):
     from .tracking import iou
 
@@ -233,14 +236,18 @@ def proposals(rgb, task, limit=DEFAULT_LIMIT, min_area=6, profile=DEFAULT_PROFIL
     candidates = []
     height, width = rgb.shape[:2]
     compact_balloon = task == "balloon" and profile == GREEN_PURPLE_PROFILE
-    # HSV saturation alone is unreliable near black. max(R,G,B)-min(R,G,B)
-    # measures actual colour signal (S*V), without a lighting-specific cutoff.
-    chroma = np.ptp(rgb, axis=2) if compact_balloon else None
+    chroma = None
     masks = list(enumerate(color_masks(rgb, task, profile)))
     if task == "goal" and profile == "orange_local":
         masks.append((0, orange_local_mask(rgb)))
     for color, raw in masks:
-        signal = cv2.bitwise_and(chroma, chroma, mask=raw) if compact_balloon else None
+        if not cv2.countNonZero(raw):
+            continue
+        if compact_balloon and chroma is None:
+            # HSV saturation alone is unreliable near black. max(R,G,B)-min(R,G,B)
+            # measures actual colour signal (S*V), without a lighting-specific cutoff.
+            r, g, b = cv2.split(rgb)
+            chroma = cv2.subtract(cv2.max(cv2.max(r, g), b), cv2.min(cv2.min(r, g), b))
         kernels = (1, 3) if task == "balloon" else (1, 5)
         if task == "goal" and profile == "goal_gap9":
             # Train-first ablation: bridge wider breaks without expanding HSV bands.
@@ -249,7 +256,7 @@ def proposals(rgb, task, limit=DEFAULT_LIMIT, min_area=6, profile=DEFAULT_PROFIL
             mask = (
                 raw
                 if kernel == 1
-                else cv2.morphologyEx(raw, cv2.MORPH_CLOSE, np.ones((kernel, kernel), np.uint8))
+                else cv2.morphologyEx(raw, cv2.MORPH_CLOSE, _MORPH_KERNELS[kernel])
             )
             retrieval = (
                 cv2.RETR_EXTERNAL
@@ -262,12 +269,13 @@ def proposals(rgb, task, limit=DEFAULT_LIMIT, min_area=6, profile=DEFAULT_PROFIL
             ):
                 retrieval = cv2.RETR_CCOMP
             contours, hierarchy = cv2.findContours(mask, retrieval, cv2.CHAIN_APPROX_SIMPLE)
+            parents = hierarchy[0, :, 3] if (retrieval == cv2.RETR_CCOMP and hierarchy is not None) else None
             for contour_index, contour in enumerate(contours):
                 if min_area > 0 and len(contour) < 3:
                     continue  # Fewer than three vertices cannot enclose positive area.
                 # CCOMP keeps foreground islands inside hoops, unlike RETR_EXTERNAL.
                 # Child contours are holes in a component, not additional balloons.
-                if retrieval == cv2.RETR_CCOMP and hierarchy[0][contour_index][3] != -1:
+                if parents is not None and parents[contour_index] != -1:
                     continue
                 area = cv2.contourArea(contour)
                 # Reject tiny contours before paying for a second native call.
@@ -279,7 +287,6 @@ def proposals(rgb, task, limit=DEFAULT_LIMIT, min_area=6, profile=DEFAULT_PROFIL
                     continue
                 if w * h > 0.75 * width * height:
                     continue
-                proposal_score = float(np.sqrt(area) * (area / (w * h)) ** 2)
                 if compact_balloon:
                     # A balloon cut off by the frame edge keeps its true size but not its
                     # aspect; leave those to the general 5:1 guard and the crop model.
@@ -294,7 +301,10 @@ def proposals(rgb, task, limit=DEFAULT_LIMIT, min_area=6, profile=DEFAULT_PROFIL
                     # Mean over the WHOLE box includes zeros outside coloured pixels:
                     # hollow rims and sparse speckle lose to filled colour evidence.
                     # Scale invariant: a large dim blob cannot win on area alone.
-                    proposal_score = compactness * cv2.mean(signal[y:y+h, x:x+w])[0] / 255
+                    roi_sig = cv2.bitwise_and(chroma[y:y+h, x:x+w], raw[y:y+h, x:x+w])
+                    proposal_score = compactness * cv2.sumElems(roi_sig)[0] / (w * h * 255)
+                else:
+                    proposal_score = float(np.sqrt(area) * (area / (w * h)) ** 2)
                 pad = int(max(w, h) * 0.12)
                 candidates.append(
                     {

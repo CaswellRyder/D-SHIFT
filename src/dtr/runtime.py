@@ -107,6 +107,14 @@ class Predictor:
             raise ValueError("Model tensor dtype does not match metadata")
         if self.output["shape"].tolist() != [1, len(self.metadata["classes"])]:
             raise ValueError("Output classes do not match metadata")
+        if self.input["dtype"] == np.int8:
+            scale, zero = self.input["quantization"]
+            self._quant_lut = quantize(np.arange(256, dtype=np.float32), scale, zero, np.int8)
+            size = self.metadata["size"]
+            self._input_buf = np.empty((1, size, size, 3), dtype=np.int8)
+        else:
+            self._quant_lut = None
+            self._input_buf = None
 
     def predict(self, rgb):
         start = time.perf_counter()
@@ -119,12 +127,14 @@ class Predictor:
                 raise ValueError("Expected HWC RGB uint8 image")
             im = Image.fromarray(array)
         size = self.metadata["size"]
-        values = np.asarray(im.resize((size, size), Image.Resampling.BILINEAR), dtype=np.float32)[
-            None
-        ]
-        if self.input["dtype"] == np.int8:
-            scale, zero = self.input["quantization"]
-            values = quantize(values, scale, zero)
+        if self._quant_lut is not None:
+            resized = np.asarray(im.resize((size, size), Image.Resampling.BILINEAR), dtype=np.uint8)
+            np.take(self._quant_lut, resized, out=self._input_buf[0])
+            values = self._input_buf
+        else:
+            values = np.asarray(im.resize((size, size), Image.Resampling.BILINEAR), dtype=np.float32)[
+                None
+            ]
         self.interpreter.set_tensor(self.input["index"], values)
         self.interpreter.invoke()
         logits = self.interpreter.get_tensor(self.output["index"])[0].astype(np.float32)

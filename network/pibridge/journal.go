@@ -1,11 +1,13 @@
 package pibridge
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type Event struct {
@@ -90,31 +92,61 @@ func (j *Journal) Manual(e Event) bool {
 }
 func (j *Journal) run() {
 	defer close(j.done)
-	enc := json.NewEncoder(j.file)
+	bw := bufio.NewWriterSize(j.file, 16*1024)
+	enc := json.NewEncoder(bw)
+	flushTicker := time.NewTicker(time.Second)
+	defer flushTicker.Stop()
 	safety, missions, manual := j.safety, j.missions, j.manual
 	for safety != nil || missions != nil || manual != nil {
 		var e Event
 		var ok bool
-		select {
-		case e, ok = <-safety:
-			if !ok {
-				safety = nil
-				continue
+		flushNow := false
+		// Prioritize safety events ahead of buffered manual samples.
+		if safety != nil {
+			select {
+			case e, ok = <-safety:
+				if !ok {
+					safety = nil
+					continue
+				}
+				flushNow = true
+			default:
 			}
-		case e, ok = <-missions:
-			if !ok {
-				missions = nil
-				continue
-			}
-		case e, ok = <-manual:
-			if !ok {
-				manual = nil
+		}
+		if !flushNow {
+			select {
+			case e, ok = <-safety:
+				if !ok {
+					safety = nil
+					continue
+				}
+				flushNow = true
+			case e, ok = <-missions:
+				if !ok {
+					missions = nil
+					continue
+				}
+				flushNow = true
+			case e, ok = <-manual:
+				if !ok {
+					manual = nil
+					continue
+				}
+			case <-flushTicker.C:
+				if bw.Buffered() > 0 && bw.Flush() != nil {
+					j.healthy.Store(false)
+				}
 				continue
 			}
 		}
 		if enc.Encode(e) != nil {
 			j.healthy.Store(false)
+		} else if (flushNow || (len(j.safety) == 0 && len(j.missions) == 0 && len(j.manual) == 0)) && bw.Flush() != nil {
+			j.healthy.Store(false)
 		}
+	}
+	if bw.Flush() != nil {
+		j.healthy.Store(false)
 	}
 	if j.file.Sync() != nil {
 		j.healthy.Store(false)

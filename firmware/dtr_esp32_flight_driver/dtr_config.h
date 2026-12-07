@@ -23,6 +23,17 @@
 #define DTR_ESC_3D_MODE 1
 #endif
 
+// 1 = poll Adafruit BNO055 for AUTO gyro yaw damping (fails open if disconnected).
+#ifndef DTR_IMU_ENABLED
+#define DTR_IMU_ENABLED 1
+#endif
+
+// 1 = BNO055 over UART on XIAO D6 (GPIO43 TX) / D7 (GPIO44 RX) @ 115200 baud (PS1=3V).
+// 0 = BNO055 over I2C Wire1 on XIAO D2 (GPIO3 SDA) / D10 (GPIO9 SCL) @ 0x28.
+#ifndef DTR_IMU_UART
+#define DTR_IMU_UART 1
+#endif
+
 namespace dtr {
 
 // ---- I2C slave (Pi is the master) -------------------------------------------
@@ -30,6 +41,22 @@ constexpr uint8_t I2C_ADDRESS = 0x42;
 constexpr int SDA_PIN = 5;  // D4
 constexpr int SCL_PIN = 6;  // D5
 constexpr uint32_t I2C_HZ = 100000;
+
+// ---- BNO055 UART (XIAO D6/D7, 115200 8N1; bridge BNO055 PS1 -> 3V) ----------
+// Standard wiring: XIAO D6 (TX) -> BNO055 SCL (RX), XIAO D7 (RX) <- BNO055 SDA (TX).
+// Driver auto-swaps RX/TX pins on retry if D6/D7 are reversed.
+constexpr int IMU_UART_TX_PIN = 43;           // D6 / GPIO43
+constexpr int IMU_UART_RX_PIN = 44;           // D7 / GPIO44
+constexpr uint32_t IMU_UART_BAUD = 115200;
+constexpr uint32_t IMU_UART_TIMEOUT_MS = 6;   // 14 B @ 115200 ~ 1.2 ms + chip response
+
+// ---- I2C master bus 1 (legacy Wire1 fallback when DTR_IMU_UART=0) -----------
+// Separate pins leave Wire dedicated to Pi slave 0x42. GPIO3 also serves as a JTAG strap.
+constexpr uint8_t IMU_I2C_ADDRESS = 0x28;  // 0x29 jumper open (default)
+constexpr int IMU_SDA_PIN = 3;             // D2 / GPIO3 (STEMMA QT blue)
+constexpr int IMU_SCL_PIN = 9;             // D10 / GPIO9 (STEMMA QT yellow)
+constexpr uint32_t IMU_I2C_HZ = 100000;
+constexpr uint16_t IMU_I2C_TIMEOUT_MS = 4;   // stays inside Pi E3 ACK window (12 B @ 100 kHz ~ 1.3 ms + stretch)
 
 // ---- ESC outputs (50 Hz, 14-bit LEDC) ---------------------------------------
 constexpr int kMotorCount = 4;
@@ -76,7 +103,7 @@ constexpr uint32_t kZeroCrossDwellMs = 80;
 constexpr uint32_t kReversalStaggerMs = 40;
 
 // ---- Centerline aerodynamic coupling & hover feedforward trims --------------
-// PROVISIONAL — measure empirically during tethered flight.
+// Measure hover trim during tethered flight.
 constexpr float kHoverTrimZ = 0.0f;               // steady lift trim when ballast is negatively buoyant
 constexpr float kFrontFanSuctionCounterX = 0.10f; // mid-aft counter-thrust when front white fan sucks
 constexpr float kFrontFanBlowCounterX = -0.10f;   // mid-aft counter-thrust when front white fan blows
@@ -110,26 +137,39 @@ constexpr float kFanRampDownPerS = 5.0f;
 constexpr uint32_t kMaxSlewDtMs = 100;        // clamp dt after a stalled loop
 
 // ---- Autonomous guidance ----------------------------------------------------
-// PROVISIONAL — tune during tethered flight
+// Tune yaw response during tethered flight.
 constexpr float kYawKpPerDeg = 0.02f;         // 10 deg error -> 0.20 yaw
-constexpr float kYawKdPerDegS = 0.003f;       // gentle vision-rate damping (until IMU added)
+constexpr float kYawKdPerDegS = 0.003f;       // fallback vision-rate damping when IMU absent
 constexpr float kYawRateFilterAlpha = 0.35f;  // low-pass smoothing on vision dyaw/dt
-constexpr float kYawDampMaxCmd = 0.15f;       // cap derivative contribution
+constexpr float kYawDampMaxCmd = 0.15f;       // cap vision derivative contribution
 constexpr uint32_t kYawRateMinDtMs = 30;
 constexpr uint32_t kYawRateMaxDtMs = 350;
+// ---- BNO055 gyro yaw-rate damping (AUTO mode only; IMUPLUS 6-DoF fusion) ----
+// Mounted flat chip-down under aft bay with plugged STEMMA QT facing +X forward:
+// chip axes form exact NED (+X fwd, +Y right, +Z down), so +gz = yaw right.
+constexpr float kImuYawRateSign = 1.0f;
+constexpr float kImuYawRateFilterAlpha = 0.45f;   // 50 Hz light smoothing on gyro gz
+constexpr float kImuYawKdPerDegS = 0.014f;        // critically damped for Izz ~ 0.068 kg*m^2
+constexpr float kImuHoldKdPerDegS = 0.010f;       // spin brake during SEARCH observe / LOST / ENTER coast
+constexpr float kImuYawDampMaxCmd = 0.30f;        // cap gyro braking contribution
+constexpr float kImuYawRateDeadbandDegS = 0.6f;   // residual spin stop threshold inside deadband
+constexpr float kImuMaxPlausibleDegS = 500.0f;    // reject corrupted burst reads
+constexpr uint32_t kImuSampleStaleMs = 150;
+constexpr uint32_t kImuRetryMs = 1000;
+constexpr uint8_t kImuFaultThreshold = 5;
 constexpr float kYawDeadbandDeg = 2.0f;
 constexpr float kYawMaxCmd = 0.45f;
 constexpr float kYawGateDeg = 12.0f;          // forward drive only inside this cone
-// PROVISIONAL — tune during tethered flight
+// Tune elevation response during tethered flight.
 constexpr float kElevKpPerCm = 0.008f;        // 50 cm error -> 0.40 up
 constexpr float kElevDeadbandCm = 5.0f;
 constexpr float kUpMaxCmd = 0.5f;
-// PROVISIONAL — tune during tethered flight
+// Tune forward approach speed during tethered flight.
 constexpr float kTrackForward = 0.45f;
 constexpr uint16_t kTrackFreshAgeMs = 800;    // forward needs FOLLOW_FRESH or age <= this
 constexpr float kApproachSlowCm = 150.0f;     // forward scales down inside this range
 constexpr float kApproachMinScale = 0.4f;
-// PROVISIONAL — tune during tethered flight
+// Tune capture and goal entry during tethered flight.
 constexpr float kFanCenterGainScale = 0.6f;   // gentler centering while capturing
 constexpr float kFanForward = 0.2f;
 constexpr float kEnterForward = 0.35f;
@@ -137,12 +177,18 @@ constexpr float kEnterCoastForward = 0.2f;
 constexpr uint32_t kEnterCoastMs = 1500;
 constexpr uint32_t kEnterBlowMs = 1000;       // reverse blow pulse after GOAL coast to eject balloon
 constexpr float kAvoidYaw = 0.35f;
-// PROVISIONAL — tune during tethered flight
+// Tune the timed search and launch commands during tethered flight.
 constexpr float kSearchYaw = 0.35f;
 constexpr uint32_t kSearchTurnMs = 900;
 constexpr uint32_t kSearchObserveMs = 1000;
 constexpr uint32_t kSearchMaxSteps = 6;
-// PROVISIONAL — tune during tethered flight
+constexpr uint32_t kSearchRelocateMoveMs = 1400;
+constexpr float kSearchRelocateForward = 0.24f;
+constexpr float kSearchRelocateUp = 0.25f;
+constexpr uint32_t kAutoLaunchClimbMs = 2500;
+constexpr float kAutoLaunchUp = 0.35f;
+constexpr float kAutoLaunchForward = 0.22f;
+// Check autonomous command limits during tethered flight.
 constexpr float kAutoAuthority = 0.6f;        // max |axis| any AUTO command may reach
 constexpr float kFanThrottle = 0.5f;          // front capture fan suction level (+0.5)
 constexpr float kFanBlowThrottle = -0.55f;    // front capture fan reverse blow level (-0.55)

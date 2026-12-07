@@ -208,7 +208,10 @@ func (s *Server) Handle(p protocol.Packet, source netip.AddrPort, now uint64) *p
 	if p.Session != s.session || source != s.owner {
 		return nil
 	}
-	digest := protocol.Digest(p.Payload)
+	var digest string
+	if p.Kind != protocol.Poll {
+		digest = protocol.Digest(p.Payload)
+	}
 	if p.Kind == protocol.Safety && p.Sequence == s.seq[protocol.Safety] {
 		if digest != s.safetyDigest {
 			return nil

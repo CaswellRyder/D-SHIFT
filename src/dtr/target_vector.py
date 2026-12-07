@@ -23,9 +23,9 @@ Steps
     1. undistort: fisheye pixel -> flat-lens coordinates (direction to the goal)
     2. distance: find the depth at which the goal (known real height) would look
        goal_height_px tall through this lens
-    3. offsets: right = x_flat * depth, up = -y_flat * depth (relative to the origin)
-    4. yaw = atan2(right, depth), elevation change = up,
-       travel = sqrt(right^2 + depth^2)
+    3. transform the estimated midpoint from camera coordinates to the configured
+       body origin, then apply the opening offset along body up
+    4. derive yaw, elevation change and horizontal travel from that aim point
 
 Measuring the height (center line, not the bounding box)
     find_depth() assumes goal_height_px is measured straight down the target's
@@ -44,7 +44,8 @@ Measuring the height (center line, not the bounding box)
     (first target pixel from the top and last from the bottom at the middle x).
     That matches what this script expects and removes both errors.
 
-Assumes a level camera (no roll/pitch) and an upright goal. Pure Python.
+Assumes an upright goal. An applied camera pose expresses the opening
+relative to the body origin.
 """
 import math
 
@@ -53,6 +54,7 @@ class VectorCreator:
     # ADAPTED: calibration and dimensions come from the runtime lens.
     def __init__(self, lens, sizes, origin=None, pass_through_margin_m=0.0,
                  triangle_point_down=True, mount=None):
+        self.lens = lens
         self.IMAGE_WIDTH, self.IMAGE_HEIGHT = lens.width, lens.height
         self.FX, self.FY = lens.K[0, 0], lens.K[1, 1]
         self.CX, self.CY = lens.K[0, 2], lens.K[1, 2]
@@ -61,7 +63,10 @@ class VectorCreator:
         self.ORIGIN_X, self.ORIGIN_Y = origin or (None, None)
         self.PASS_THROUGH_MARGIN_M = pass_through_margin_m
         self.sizes = sizes
-        self.mount = mount
+        # Preserve camera-relative behavior for a placeholder mount. A modeled
+        # pose can be applied without making a physical calibration claim.
+        self.mount = (mount if mount is not None
+                      and (mount.calibrated or mount.pose_estimated) else None)
         # ADAPTED: use measured outer sizes (configs/target_sizes.json); Connor used square .6096,
         # circle .9271 (inside diameter), triangle 1.5146, balloon .762.
         self.TARGET_HEIGHT_M = {label: s.get('height_m', s['width_m'])
@@ -73,9 +78,20 @@ class VectorCreator:
             label: (-1 if triangle_point_down else 1) * h / 6
             if label.endswith('triangle') else 0.0
             for label, h in self.TARGET_HEIGHT_M.items()}
+        self._mount_up_unit = (self.mount.camera_direction((0, 0, 1.0))
+                               if self.mount is not None else None)
+        if self.mount is None and (self.ORIGIN_X is not None or self.ORIGIN_Y is not None):
+            ox = self.CX if self.ORIGIN_X is None else self.ORIGIN_X
+            oy = self.CY if self.ORIGIN_Y is None else self.ORIGIN_Y
+            self._xo, self._yo = self.pixel_to_flat(ox, oy)
+        else:
+            self._xo, self._yo = 0.0, 0.0
+        self._atan_xo = math.atan(self._xo)
 
     # ADAPTED: flight-loop wrapper; box middle + centre-line height in, None when unusable.
     def vector_for(self, label, box, center_height_px=None, *, triangle_point_down=None):
+        if box[1] <= 1 or box[3] >= self.IMAGE_HEIGHT - 1:
+            return None  # The visible height cannot determine metric guidance.
         h = box[3] - box[1] if center_height_px is None else center_height_px
         try:
             result = self.target_vector((box[0]+box[2])/2, (box[1]+box[3])/2, label, h,
@@ -106,40 +122,27 @@ class VectorCreator:
     def pixel_to_flat(self, u, v):
         """Pixel -> flat-lens coordinates (undistort). (x, y, 1) is the direction of the
         light that hit this pixel: x right, y down, per 1 unit forward."""
-        xb, yb = (u - self.CX) / self.FX, (v - self.CY) / self.FY
-        rb = math.hypot(xb, yb)                     # fisheye radius (= angle if all k = 0)
-        if rb < 1e-12:
-            return xb, yb
-        t = rb
-        for _ in range(20):                         # Newton: solve for the true angle t
-            t2 = t * t
-            f = t * (1 + t2 * (self.K1 + t2 * (self.K2 + t2 * (self.K3 + t2 * self.K4)))) - rb
-            df = 1 + t2 * (3 * self.K1 + t2 * (5 * self.K2 + t2 * (7 * self.K3 + 9 * t2 * self.K4)))
-            step = f / df
-            t -= step
-            if abs(step) < 1e-12:
-                break
-        if not 0 <= t < math.pi / 2:
-            raise ValueError("pixel is outside the usable lens range")
-        s = math.tan(t) / rb                        # angle -> flat-lens radius
-        return xb * s, yb * s
+        x, y, z = self.lens.rays([[u, v]])[0]
+        return float(x / z), float(y / z)
 
-
-    # ---------- distance ----------
     def find_depth(self, xf, yf, goal_type, goal_height_px):
-        """Forward depth (m) at which the target, centered on direction (xf, yf), would look
-        goal_height_px tall in this image. Its top is half its height above the middle and
-        its bottom half its height below, on the vertical line through the middle.
-        goal_height_px must be measured on that center line, not the bounding box
-        (box heights read short near the image edges; see the top of the file)."""
+        """Fit the projected height of an upright segment through the target midpoint."""
         height = self.TARGET_HEIGHT_M[goal_type]
-        half = height / 2                                # top/bottom are half above/below
-        depth = self.FY * height / goal_height_px             # flat-lens start guess
-        for _ in range(30):              # looks ~1/depth, so rescale until it matches
-            top = self.flat_to_pixel(xf, yf - half / depth)[1]
-            bot = self.flat_to_pixel(xf, yf + half / depth)[1]
-            new = depth * (bot - top) / goal_height_px
-            if abs(new - depth) < 1e-9 * depth:
+        half_h = height * 0.5
+        if self._mount_up_unit is None:
+            dx, dy, dz = 0.0, -half_h, 0.0
+        else:
+            ux, uy, uz = self._mount_up_unit
+            dx, dy, dz = ux * half_h, uy * half_h, uz * half_h
+        depth = max(self.FY * height / goal_height_px, abs(dz) + 1e-6)
+        for _ in range(30):
+            x, y = xf * depth, yf * depth
+            top = self.flat_to_pixel((x + dx) / (depth + dz), (y + dy) / (depth + dz))[1]
+            bottom = self.flat_to_pixel((x - dx) / (depth - dz), (y - dy) / (depth - dz))[1]
+            new = depth * abs(bottom - top) / goal_height_px
+            if not math.isfinite(new) or new <= abs(dz):
+                raise ValueError("target depth is outside the upright-height model")
+            if abs(new - depth) < 1e-6 * depth:
                 return new
             depth = new
         return depth
@@ -153,36 +156,23 @@ class VectorCreator:
             raise ValueError(f"unknown goal_type {goal_type!r}, use one of {list(self.TARGET_HEIGHT_M)}")
         if goal_height_px <= 0:
             raise ValueError("goal_height_px must be > 0")
-        ox = self.IMAGE_WIDTH / 2 if self.ORIGIN_X is None else self.ORIGIN_X
-        oy = self.IMAGE_HEIGHT / 2 if self.ORIGIN_Y is None else self.ORIGIN_Y
-
-        # 1) undistort to flat-lens coordinates
-        xf, yf = self.pixel_to_flat(x_pix_cord, y_pix_cord)     # goal direction
-        xo, yo = self.pixel_to_flat(ox, oy)                     # heading direction
-
-        # 2) how far ahead the goal is
+        xf, yf = self.pixel_to_flat(x_pix_cord, y_pix_cord)
         depth = self.find_depth(xf, yf, goal_type, goal_height_px)
-
-        # 3) offsets in meters
-        right = xf * depth                                 # right of the camera axis
-        up = (yo - yf) * depth                             # box middle, above the heading
         aim_below_middle = self.AIM_BELOW_MIDDLE_M[goal_type]
         if triangle_point_down is not None and goal_type.endswith('triangle'):
             aim_below_middle = (-1 if triangle_point_down else 1) * self.TARGET_HEIGHT_M[goal_type] / 6
-        aimed_up = up - aim_below_middle
 
-        # 4) outputs (apply calibrated camera-to-body/funnel mount transform when present)
-        if self.mount is not None and getattr(self.mount, 'calibrated', False):
-            body_fwd, body_right, body_up = self.mount.transform((right, -aimed_up, depth))
-            if body_fwd <= 1e-6:
+        right, down = xf * depth, yf * depth
+        if self.mount is not None:
+            forward, right, up = self.mount.transform((right, down, depth))
+            if forward <= 1e-6:
                 raise ValueError("target is not ahead of body reference")
-            yaw_deg = math.degrees(math.atan2(body_right, body_fwd))
-            elev_change_m = float(body_up)
-            travel_m = math.hypot(body_right, body_fwd) + self.PASS_THROUGH_MARGIN_M
-            return yaw_deg, elev_change_m, travel_m
+            up -= aim_below_middle
+            return (math.degrees(math.atan2(right, forward)), float(up),
+                    math.hypot(right, forward) + self.PASS_THROUGH_MARGIN_M)
 
-        yaw_deg = math.degrees(math.atan2(right, depth) - math.atan(xo))
-        elev_change_m = aimed_up
-        travel_m = math.hypot(right, depth) + self.PASS_THROUGH_MARGIN_M
-        return yaw_deg, elev_change_m, travel_m
+        # An explicit pixel origin is supported for camera-relative callers.
+        yaw = math.degrees(math.atan2(xf, 1) - self._atan_xo)
+        up = (self._yo - yf) * depth - aim_below_middle
+        return yaw, up, math.hypot(right, depth) + self.PASS_THROUGH_MARGIN_M
 # ===== END Connor's solution =====

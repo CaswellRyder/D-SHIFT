@@ -6,13 +6,15 @@ position, or a tuned controller. Operator tape measurements are never inputs.
 """
 
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 
 from .flight import PHASE_LABELS, encode, encode_v2
 from .lens import LensModel
-from .target_geometry import CONFIGS, CameraMount, TargetGeometry
+from .target_geometry import CONFIGS, CameraMount, TargetGeometry, steering
+from .target_vector import VectorCreator
 
 
 def add_mapping_arguments(parser):
@@ -29,6 +31,18 @@ def mapping_from_args(args):
     return FlightTelemetry(geometry)
 
 
+def _ensure_finite(value):
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError('Non-finite telemetry value')
+    elif isinstance(value, dict):
+        for item in value.values():
+            _ensure_finite(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _ensure_finite(item)
+
+
 class FlightTelemetry:
     def __init__(self, geometry=None):
         self.geometry = geometry or TargetGeometry(LensModel.ideal_equidistant())
@@ -36,18 +50,34 @@ class FlightTelemetry:
         self.mapping_status = dict(
             model='calibrated_fisheye' if self.lens.calibrated else 'ideal_equidistant_estimate',
             lens_calibrated=bool(self.lens.calibrated),
+            lens_native_fit_rms_px=self.lens.rms,
+            lens_independently_validated=False,
             mount_calibrated=bool(getattr(self.geometry.mount, 'calibrated', False)),
+            mount_pose_estimated=bool(self.geometry.mount.pose_estimated),
             range_uncertainty='Pixel-edge error only; excludes size, pose and calibration error',
             metric_coordinates='estimates; not arena position',
         )
         self._mapping = self._build_mapping()
 
     def _build_mapping(self):
-        samples = []
         # Sparse pixel grid mapped to angles; do not stretch or resample camera frames.
-        for v in range(0, self.lens.height + 1, 20):
-            for u in range(0, self.lens.width + 1, 20):
-                trusted = bool(self.lens.in_view([[u, v]])[0])
+        vs = range(0, self.lens.height + 1, 20)
+        us = range(0, self.lens.width + 1, 20)
+        coords = [(u, v) for v in vs for u in us]
+        pts = np.asarray(coords, dtype=np.float64)
+        trusted_arr = self.lens.in_view(pts)
+        samples = []
+        try:
+            rays = self.lens.rays(pts)
+            bearings = np.degrees(np.arctan2(rays[:, 0], rays[:, 2]))
+            elevations = np.degrees(np.arctan2(-rays[:, 1], np.hypot(rays[:, 0], rays[:, 2])))
+            for idx, (u, v) in enumerate(coords):
+                samples.append(dict(u=u, v=v, bearing_deg=float(bearings[idx]),
+                                    elevation_deg=float(elevations[idx]),
+                                    trusted=bool(trusted_arr[idx])))
+        except ValueError:
+            for idx, (u, v) in enumerate(coords):
+                trusted = bool(trusted_arr[idx])
                 try:
                     ray = self.lens.rays([[u, v]])[0]
                     bearing = float(np.degrees(np.arctan2(ray[0], ray[2])))
@@ -66,6 +96,10 @@ class FlightTelemetry:
     def mapping(self):
         return self._mapping
 
+    def vector_creator(self, *, triangle_point_down=True):
+        return VectorCreator(self.lens, self.geometry.sizes, mount=self.geometry.mount,
+                             triangle_point_down=triangle_point_down)
+
     def _locate(self, track, now):
         x1, y1, x2, y2 = track['box']
         if not self.lens.in_view([[(x1 + x2) / 2, (y1 + y2) / 2]])[0]:
@@ -79,7 +113,7 @@ class FlightTelemetry:
         result['range_qualified'] = False  # No measured pose/size uncertainty model yet.
         result['age_ms'] = round(result['age_ms'], 6)
         result['seen_ms'] = round(result['seen_ms'], 6)
-        json.dumps(result, allow_nan=False)  # Singular inversions must not poison a frame log.
+        _ensure_finite(result)  # Singular inversions must not poison a frame log.
         return result
 
     def observe(self, row, now):
@@ -129,10 +163,21 @@ class FlightTelemetry:
         pointing = (target is not None and target['age_ms'] <= 800
                     and target['seen_ms'] <= 100 and not target['clipped']
                     and message['cmd'] in ('TRACK', 'FAN_ON', 'ENTER'))
+        published_vector = published or {}
+        opening = None
+        if target is not None and target['label'].endswith('_triangle') and not target['clipped']:
+            yaw, up, travel = (published_vector.get(key) for key in ('yaw_deg', 'elev_m', 'travel_m'))
+            if all(value is not None and np.isfinite(value) for value in (yaw, up, travel)):
+                angle = np.radians(yaw)
+                opening = (float(travel * np.cos(angle)), float(travel * np.sin(angle)), up)
         # These errors describe where to look. ESP32 gains/limits/actuator mix are unknown.
-        guidance = dict(yaw_error_deg=target['yaw_err_deg'] if pointing else None,
-                        climb_error_deg=target['climb_err_deg'] if pointing else None,
-                        forward_thrust=None)
+        yaw_error, climb_error = None, None
+        if pointing:
+            if opening is not None:
+                yaw_error, climb_error = steering(opening)
+            elif not target['label'].endswith('_triangle'):
+                yaw_error, climb_error = target['yaw_err_deg'], target['climb_err_deg']
+        guidance = dict(yaw_error_deg=yaw_error, climb_error_deg=climb_error, forward_thrust=None)
         camera_delta, navigation_delta, image_error = None, None, None
         if target is not None:
             right, down, forward = target['cam_xyz_m']
@@ -140,7 +185,6 @@ class FlightTelemetry:
             forward, right, up = target['body_xyz_m']
             navigation_delta = dict(x_right_m=right, y_up_m=up, z_forward_m=forward)
             image_error = dict(x_right=published['x'], y_up=-published['y'])
-        published_vector = message.get('target') or {}
         packet = dict(target_vector=dict(**{k: published_vector.get(k) for k in ('yaw_deg', 'elev_m', 'travel_m')}, source='connor_vector_creation'), schema='pi-esp32-guidance-draft-v1', seq=message['seq'],
                       frame_time_s=float(now), timestamp_kind='post_acquisition_monotonic',
                       sensor_timestamp='recorded separately in the frame row; no IMU clock alignment yet',
@@ -149,6 +193,7 @@ class FlightTelemetry:
                       delta_axes='x_right,y_up,z_forward', coordinate_frame='vehicle_relative',
                       delta_meaning='current target offset; not a change between consecutive frames',
                       camera_delta_m=camera_delta, navigation_delta_m=navigation_delta,
+                      triangle_opening_body_xyz_m=opening,
                       camera_error_normalized=image_error,
                       image_error_origin='image centre; metric XYZ uses the calibrated optical axis and mount',
                       desired_standoff_m=None, forward_error_m=None,

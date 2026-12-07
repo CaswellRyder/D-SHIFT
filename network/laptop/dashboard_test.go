@@ -23,7 +23,7 @@ func TestDashboardRoutesAndBoundaries(t *testing.T) {
 		{"/", "localhost:8782", "http://localhost:8783", 403, "invalid"},
 		{"/", "localhost:8782.evil.invalid", "", 403, "invalid"},
 		{"/", "evil.invalid", "", 403, "invalid"}, {"/", "127.0.0.1:8782", "http://evil.invalid", 403, "invalid"}, {"/manual.test.mjs", "127.0.0.1:8782", "", 404, ""},
-		{"/mode.js", "127.0.0.1:8782", "", 200, "modeView"}, {"/manual.js", "127.0.0.1:8782", "", 200, "ManualStream"},
+		{"/mode.js", "127.0.0.1:8782", "", 200, "modeView"}, {"/manual.js", "127.0.0.1:8782", "", 200, "ManualStream"}, {"/spatial.js", "127.0.0.1:8782", "", 200, "SpatialGridView"},
 		{"/mode.test.mjs", "127.0.0.1:8782", "", 404, ""}, {"/app.test.mjs", "127.0.0.1:8782", "", 404, ""},
 		{"/", "127.0.0.1:8782", "", 200, `id="mode-manual"`}, {"/", "127.0.0.1:8782", "", 200, `id="disarm"`},
 	} {

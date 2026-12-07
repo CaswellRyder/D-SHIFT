@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dtr.local/link/protocol"
@@ -18,6 +19,9 @@ const (
 	motorPeriod            = 50 * time.Millisecond
 	motorProbePeriod       = time.Second
 	motorStatusLease       = 300 * time.Millisecond
+	motorE2Keepalive       = 180 * time.Millisecond
+	motorAxisMinGap        = 15 * time.Millisecond
+	motorDefaultReadSettle = 1500 * time.Microsecond
 	maxTransientE1Failures = 3
 )
 
@@ -42,19 +46,29 @@ type MotorLink struct {
 	estopAck, resetAck, disarmAck uint64
 	estopAttempt, disarmAttempt   uint64
 	staleDisarmEpoch              uint64
+	lastE2Seq                     uint64
+	lastE2At                      time.Time
+	lastE2Epoch                   uint32
+	lastE2Mode                    uint8
+	hasLastE2                     bool
+	lastCycleAt                   time.Time
+	readSettle                    time.Duration
 
 	mu                sync.Mutex
 	intent            motorIntent
 	faultHold         bool
 	espEstopped       bool
 	status            *protocol.ESPStatus
+	lastE3            E3
+	hasE3             bool
 	statusAt          time.Time
 	busErrors         uint64
 	lastError         string
-	syncBarrierEpoch  uint64
-	pauseBarrierEpoch uint64
+	syncBarrierEpoch  atomic.Uint64
+	pauseBarrierEpoch atomic.Uint64
 
 	wake       chan struct{}
+	urgentWake chan struct{}
 	closed     chan struct{}
 	closeOnce  sync.Once
 	closeError error
@@ -69,7 +83,9 @@ func newMotorLink(device io.ReadWriteCloser) (*MotorLink, error) {
 		if session := binary.LittleEndian.Uint32(nonce[:]); session != 0 {
 			return &MotorLink{
 				device: device, session: session, intent: motorIntent{mode: ESPPause, epoch: 1},
-				wake: make(chan struct{}, 1), closed: make(chan struct{}),
+				wake:       make(chan struct{}, 1),
+				urgentWake: make(chan struct{}, 1),
+				closed:     make(chan struct{}),
 			}, nil
 		}
 	}
@@ -92,6 +108,13 @@ func (l *MotorLink) Update(intent motorIntent) {
 	if intent.mode != old.mode || intent.epoch != old.epoch || (old.hold && !intent.hold) ||
 		intent.fan != old.fan || intent.estopEpoch != old.estopEpoch || intent.disarmEpoch != old.disarmEpoch {
 		select {
+		case l.urgentWake <- struct{}{}:
+		default:
+		}
+		return
+	}
+	if (!old.hold && intent.hold) || intent.axes != old.axes {
+		select {
 		case l.wake <- struct{}{}:
 		default:
 		}
@@ -110,14 +133,31 @@ func (l *MotorLink) Run(ctx context.Context) {
 			return
 		default:
 		}
-		l.cycle(time.Now())
+		now := time.Now()
+		l.lastCycleAt = now
+		l.cycle(now)
 		select {
 		case <-ctx.Done():
 			return
 		case <-l.closed:
 			return
 		case <-ticker.C:
+		case <-l.urgentWake:
 		case <-l.wake:
+			if wait := motorAxisMinGap - time.Since(l.lastCycleAt); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-l.closed:
+					timer.Stop()
+					return
+				case <-l.urgentWake:
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
 		}
 	}
 }
@@ -222,6 +262,9 @@ func (l *MotorLink) cycle(now time.Time) {
 	}
 	l.e1Failures = 0
 	l.synced = !(e1.AckResult == AckRejected && e1.RejectReason == rejectSession)
+	if !l.synced {
+		l.hasLastE2 = false
+	}
 	l.nextProbe = time.Time{}
 	if !l.synced {
 		l.nextProbe = now.Add(motorProbePeriod)
@@ -254,25 +297,35 @@ func (l *MotorLink) cycle(now time.Time) {
 		if current && fetched.Before(intent.controlDeadline) {
 			g := l.source.Guidance(fetched)
 			if guidance, ok := g.motorFrame(fetched, l.session, l.e2Seq+1, e.ControlEpoch); ok {
-				l.e2Seq++
-				frame, err := EncodeE2(guidance)
-				if err == nil {
-					err = l.write(frame)
-				}
-				operation := "E2 write"
-				if err == nil {
-					operation = "E3 read after E2"
-					var e2 E3
-					e2, err = l.read(MagicE2, l.e2Seq)
+				needE2 := !l.hasLastE2 || g.Seq != l.lastE2Seq || e.ControlEpoch != l.lastE2Epoch ||
+					e.Mode != l.lastE2Mode || fetched.Sub(l.lastE2At) >= motorE2Keepalive
+				if needE2 {
+					l.e2Seq++
+					frame, err := EncodeE2(guidance)
 					if err == nil {
-						st = e2
+						err = l.write(frame)
 					}
-				}
-				if err != nil {
-					manual := e.Mode == ESPManual || e1.Mode == ESPManual
-					l.recordFailure(operation, now, !manual)
-					if !manual {
-						return
+					operation := "E2 write"
+					if err == nil {
+						operation = "E3 read after E2"
+						var e2 E3
+						e2, err = l.read(MagicE2, l.e2Seq)
+						if err == nil {
+							st = e2
+							l.lastE2Seq = g.Seq
+							l.lastE2At = fetched
+							l.lastE2Epoch = e.ControlEpoch
+							l.lastE2Mode = e.Mode
+							l.hasLastE2 = true
+						}
+					}
+					if err != nil {
+						l.hasLastE2 = false
+						manual := e.Mode == ESPManual || e1.Mode == ESPManual
+						l.recordFailure(operation, now, !manual)
+						if !manual {
+							return
+						}
 					}
 				}
 			}
@@ -286,7 +339,7 @@ func (l *MotorLink) cycle(now time.Time) {
 	if syncing && l.synced && e1.AckResult != AckRejected && intent.mode > ESPPause && e1.Mode == ESPPause && e.ControlEpoch == uint32(intent.epoch) {
 		// A PAUSE sync latches the controller at this epoch. A fresh operator
 		// Resume must advance it before the link can drive the controller.
-		l.syncBarrierEpoch = intent.epoch
+		l.syncBarrierEpoch.Store(intent.epoch)
 	}
 	if !syncing && l.synced && e1.AckResult == AckRejected && e1.RejectReason == rejectControllerGate &&
 		(e1.Mode == ESPPause || e1.Mode == ESPFailsafe) && e.Mode > ESPPause && e.Flags&E1DisarmRequest == 0 &&
@@ -294,24 +347,22 @@ func (l *MotorLink) cycle(now time.Time) {
 		// The controller latched PAUSE on its own (E1 silence failsafe) at the
 		// current epoch and gates every MANUAL/AUTO frame until a newer one.
 		// Only a fresh operator Resume can clear it, so pause the link too.
-		l.pauseBarrierEpoch = intent.epoch
+		l.pauseBarrierEpoch.Store(intent.epoch)
 	}
 	l.espEstopped = st.Flags&E3EstopLatched != 0
-	l.status = l.decodeStatus(st)
+	l.status = nil
+	l.lastE3 = st
+	l.hasE3 = true
 	l.statusAt = time.Now()
 	l.mu.Unlock()
 }
 
 func (l *MotorLink) syncBarrier() uint64 {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.syncBarrierEpoch
+	return l.syncBarrierEpoch.Load()
 }
 
 func (l *MotorLink) pauseBarrier() uint64 {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.pauseBarrierEpoch
+	return l.pauseBarrierEpoch.Load()
 }
 
 func (l *MotorLink) write(p [FrameSize]byte) error {
@@ -323,6 +374,9 @@ func (l *MotorLink) write(p [FrameSize]byte) error {
 }
 
 func (l *MotorLink) read(magic uint8, seq uint16) (E3, error) {
+	if l.readSettle > 0 {
+		time.Sleep(l.readSettle)
+	}
 	const attempts = 4
 	for attempt := 0; attempt < attempts; attempt++ {
 		var wire [FrameSize]byte
@@ -352,8 +406,10 @@ func (l *MotorLink) recordFailure(operation string, now time.Time, disconnect bo
 	l.lastError = operation
 	if disconnect {
 		l.synced = false
+		l.hasLastE2 = false
 		l.nextProbe = now.Add(motorProbePeriod)
 		l.status = nil
+		l.hasE3 = false
 		l.faultHold = l.intent.hold
 	}
 }
@@ -399,19 +455,27 @@ func (l *MotorLink) decodeStatus(st E3) *protocol.ESPStatus {
 
 func (l *MotorLink) snapshot(now time.Time) (*protocol.ESPStatus, string) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	age := now.Sub(l.statusAt)
-	if l.status == nil || age >= motorStatusLease {
+	if (l.status == nil && !l.hasE3) || age >= motorStatusLease {
+		l.mu.Unlock()
 		return nil, "disconnected"
 	}
-	s := *l.status
+	override, raw, busErrors, lastError, faultHold := l.status, l.lastE3, l.busErrors, l.lastError, l.faultHold
+	l.mu.Unlock()
+	var s *protocol.ESPStatus
+	if override != nil {
+		copyVal := *override
+		s = &copyVal
+	} else {
+		s = l.decodeStatus(raw)
+	}
 	s.AgeMS = uint64(max(0, age.Milliseconds()))
-	s.BusErrors, s.LastError = l.busErrors, l.lastError
+	s.BusErrors, s.LastError = busErrors, lastError
 	status := fmt.Sprintf("esp %s, %s, %s", s.Mode, s.Owner, s.AckResult)
-	if l.faultHold {
+	if faultHold {
 		status += ", input_reset_required=true"
 	}
-	return &s, status
+	return s, status
 }
 
 func (l *MotorLink) Status() string {

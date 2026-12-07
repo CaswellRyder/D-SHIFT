@@ -150,14 +150,20 @@ class CaptureBuffer:
                     if self.state == 'capturing' else 0., result=self.result)
 
 
-def diagnostic_images(rgb, row):
-    """Reconstruct the unchanged pipeline's colour masks; never re-run inference."""
+def preview_mask(rgb, row):
+    """Reconstruct only the search colour mask image (used by live preview and export)."""
     phase = 'goal' if row['phase_before'] == 'goal' else 'balloon'
     masks = color_masks(rgb, phase, GREEN_PURPLE_PROFILE if phase == 'balloon' else 'v2')
     mask_rgb = np.zeros_like(rgb)
     mask_labels = ('orange_circle', 'yellow_circle') if phase == 'goal' else LABELS[phase]
     for label, mask in zip(mask_labels, masks):
         mask_rgb[mask != 0] = COLORS[label]
+    return mask_rgb
+
+
+def diagnostic_images(rgb, row):
+    """Reconstruct the unchanged pipeline's colour masks; never re-run inference."""
+    mask_rgb = preview_mask(rgb, row)
     overlay = rgb.copy()
     message = row['message']
     for track in row['tracks']:

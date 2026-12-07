@@ -4,6 +4,7 @@ The historical module and square search names remain importable for callers.
 Geometry thresholds describe complete silhouettes, not calibrated flight limits.
 """
 
+import math
 import time
 
 import cv2
@@ -49,6 +50,11 @@ def order_corners(points):
             points[np.argmax(total)], points[np.argmax(diff)]]
 
 
+_CLOSE_KERNEL = np.ones((3, 3), np.uint8)
+_COARSE_ASPECT_MIN = min(lo for lo, _ in ASPECT_LIMITS.values())
+_COARSE_ASPECT_MAX = max(hi for _, hi in ASPECT_LIMITS.values())
+
+
 def shape_hint(hull):
     """Return shape and cyclic hull corners, rejecting fragments/trapezoids."""
     area, perimeter = cv2.contourArea(hull), cv2.arcLength(hull, True)
@@ -58,22 +64,28 @@ def shape_hint(hull):
     fill = area / (rw * rh)
     if TRIANGLE_FILL[0] <= fill <= TRIANGLE_FILL[1]:
         triangle_area, triangle = cv2.minEnclosingTriangle(hull.astype(np.float32))
-        triangle = triangle.reshape(-1, 2)
-        side = np.mean(np.linalg.norm(np.roll(triangle, -1, axis=0) - triangle, axis=1))
-        # Clipped tips stay near the enclosing vertex; a trapezoid's missing apex does not.
-        gaps = [-cv2.pointPolygonTest(hull, (float(x), float(y)), True) for x, y in triangle]
-        if (triangle_area > 0 and area / triangle_area >= MIN_TRIANGLE_RATIO
-                and max(gaps) <= MAX_TIP_GAP * side):
-            return "triangle", triangle
+        if triangle_area > 0 and area / triangle_area >= MIN_TRIANGLE_RATIO:
+            triangle = triangle.reshape(-1, 2)
+            p0, p1, p2 = triangle[0], triangle[1], triangle[2]
+            side = (math.hypot(float(p1[0] - p0[0]), float(p1[1] - p0[1]))
+                    + math.hypot(float(p2[0] - p1[0]), float(p2[1] - p1[1]))
+                    + math.hypot(float(p0[0] - p2[0]), float(p0[1] - p2[1]))) / 3.0
+            # Clipped tips stay near the enclosing vertex; a trapezoid's missing apex does not.
+            gaps = [-cv2.pointPolygonTest(hull, (float(x), float(y)), True) for x, y in triangle]
+            if max(gaps) <= MAX_TIP_GAP * side:
+                return "triangle", triangle
     corners = cv2.approxPolyDP(hull, CORNER_EPS * perimeter, True).reshape(-1, 2)
     if len(corners) == 4 and fill >= MIN_FILL and max(rw / rh, rh / rw) <= 1.8:
         # Cyclic order avoids duplicate vertices from sum/difference corner ordering.
-        edges = np.roll(corners.astype(float), -1, axis=0) - corners
-        lengths = np.linalg.norm(edges, axis=1)
+        c = [(float(pt[0]), float(pt[1])) for pt in corners]
+        edges = [(c[(i + 1) & 3][0] - c[i][0], c[(i + 1) & 3][1] - c[i][1]) for i in range(4)]
+        lengths = [math.hypot(ex, ey) for ex, ey in edges]
         for i in (0, 1):
-            a, b = edges[i], edges[i + 2]
-            sine = abs(a[0] * b[1] - a[1] * b[0]) / (lengths[i] * lengths[i + 2])
-            ratio = min(lengths[i], lengths[i + 2]) / max(lengths[i], lengths[i + 2])
+            ax, ay = edges[i]
+            bx, by = edges[i + 2]
+            la, lb = lengths[i], lengths[i + 2]
+            sine = abs(ax * by - ay * bx) / (la * lb)
+            ratio = min(la, lb) / max(la, lb)
             if sine > MAX_PARALLEL_SINE or ratio < MIN_OPPOSITE_RATIO:
                 return None, None
         return "square", corners
@@ -91,9 +103,9 @@ def goal_candidates(rgb, colors=GOAL_COLORS):
     found = []
     for index, raw in enumerate(color_masks(rgb, "goal", "v2")):
         color = GOAL_COLORS[index]
-        if color not in colors:
+        if color not in colors or not cv2.countNonZero(raw):
             continue
-        mask = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        mask = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, _CLOSE_KERNEL)
         contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
         if hierarchy is None:
             continue
@@ -106,12 +118,15 @@ def goal_candidates(rgb, colors=GOAL_COLORS):
                 continue
             if w * h > 0.75 * width * height:
                 continue
+            aspect = w / h
+            if not _COARSE_ASPECT_MIN <= aspect <= _COARSE_ASPECT_MAX:
+                continue
             hull = cv2.convexHull(contour)
             hull_area = cv2.contourArea(hull)
             if hull_area <= 0:
                 continue
             shape, corners = shape_hint(hull)
-            if shape is None or not ASPECT_LIMITS[shape][0] <= w / h <= ASPECT_LIMITS[shape][1]:
+            if shape is None or not ASPECT_LIMITS[shape][0] <= aspect <= ASPECT_LIMITS[shape][1]:
                 continue
             hole, child = 0.0, hierarchy[i][2]
             while child != -1:
@@ -150,6 +165,20 @@ def validate_goal_model(metadata):
         raise ValueError("Goal search requires the seven-class goal model")
 
 
+def _triangle_point_down(candidate):
+    if candidate["shape"] != "triangle" or candidate["hollow"] < HOLLOW:
+        return None
+    # A clear apex lies above or below the more level base and between its ends.
+    (top_x, top_y), (mid_x, mid_y), (bottom_x, bottom_y) = sorted(
+        candidate["corners"], key=lambda point: point[1])
+    upper_gap, lower_gap = mid_y - top_y, bottom_y - mid_y
+    if upper_gap > 1.5 * lower_gap and min(mid_x, bottom_x) < top_x < max(mid_x, bottom_x):
+        return False
+    if lower_gap > 1.5 * upper_gap and min(top_x, mid_x) < bottom_x < max(top_x, mid_x):
+        return True
+    return None
+
+
 def find_goals(rgb, predictor, colors=GOAL_COLORS, threshold=DEFAULT_THRESHOLD,
                  max_crops=DEFAULT_MAX_CROPS, color_threshold=DEFAULT_COLOR_THRESHOLD):
     """Confirm matching shape and conditional colour evidence. Observational only."""
@@ -164,15 +193,22 @@ def find_goals(rgb, predictor, colors=GOAL_COLORS, threshold=DEFAULT_THRESHOLD,
     start = time.perf_counter()
     candidates = goal_candidates(rgb, colors)[:max_crops]
     searched = time.perf_counter()
-    crops = [rgb[c["crop_box"][1]:c["crop_box"][3], c["crop_box"][0]:c["crop_box"][2]]
-             for c in candidates]
+    orientations = [_triangle_point_down(candidate) for candidate in candidates]
+    crops = []
+    for candidate, point_down in zip(candidates, orientations):
+        x1, y1, x2, y2 = candidate["crop_box"]
+        crop = rgb[y1:y2, x1:x2]
+        # Confirm using the model's point-down view while keeping frame coordinates.
+        crops.append(cv2.flip(crop, 0) if point_down is False else crop)
     results = (predictor.predict_many(crops) if hasattr(predictor, "predict_many")
                else [predictor.predict(crop) for crop in crops])
     classified = time.perf_counter()
     height, width = rgb.shape[:2]
     detections = []
-    for candidate, result in zip(candidates, results):
-        evidence = goal_evidence(result["scores"], classes, threshold)
+    for candidate, result, point_down in zip(candidates, results, orientations):
+        cached_ev = result.get("goal_evidence")
+        evidence = (cached_ev if cached_ev is not None and cached_ev.get("threshold") == threshold
+                    else goal_evidence(result["scores"], classes, threshold))
         shape, shape_score = evidence["shape"], evidence["shape_score"]
         scores = evidence["color_scores_given_shape"]
         color = max(scores, key=scores.get)
@@ -182,12 +218,15 @@ def find_goals(rgb, predictor, colors=GOAL_COLORS, threshold=DEFAULT_THRESHOLD,
             continue
         x1, y1, x2, y2 = candidate["box"]
         cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-        detections.append(dict(
+        detection = dict(
             candidate, label=f"{color}_{shape}", color=color,
             score=float(shape_score), color_score=float(color_score),
             center_normalized=[float(2 * cx / width - 1), float(2 * cy / height - 1)],
             size_px=float(max(x2 - x1, y2 - y1)),
-        ))
+        )
+        if point_down is not None:
+            detection["triangle_point_down"] = point_down
+        detections.append(detection)
     return dict(
         detections=detections,
         neural_calls=len(crops),

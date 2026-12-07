@@ -47,8 +47,10 @@ def steering(body):
 
 
 class CameraMount:
-    def __init__(self, yaw_deg=0, pitch_deg=0, roll_deg=0, translation_m=(0, 0, 0), calibrated=False):
+    def __init__(self, yaw_deg=0, pitch_deg=0, roll_deg=0, translation_m=(0, 0, 0),
+                 calibrated=False, pose_estimated=False):
         self.calibrated = bool(calibrated)
+        self.pose_estimated = bool(pose_estimated)
         y, p, r = np.radians([yaw_deg, pitch_deg, roll_deg])
         cy, sy, cp, sp, cr, sr = np.cos(y), np.sin(y), np.cos(p), np.sin(p), np.cos(r), np.sin(r)
         yaw = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])
@@ -66,6 +68,10 @@ class CameraMount:
 
     def transform(self, cam):
         return self.rotation @ np.array([cam[2], cam[0], -cam[1]]) + self.translation
+
+    def camera_direction(self, body_direction):
+        forward, right, up = self.rotation.T @ body_direction
+        return np.array([right, -up, forward])
 
 
 class TargetGeometry:

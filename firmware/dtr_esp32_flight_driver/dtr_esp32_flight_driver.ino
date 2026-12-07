@@ -8,11 +8,12 @@
 
 #include "dtr_config.h"
 #include "dtr_flight_protocol.h"
+#include "dtr_bno055.h"
 #include "dtr_auto_guidance.h"
 #include "dtr_actuator_hal.h"
 #include "dtr_flight_arbiter.h"
 
-static const uint8_t kRxSlots = 4;
+static const uint8_t kRxSlots = 8;
 
 // ---- Shared with the I2C callbacks (guarded by the two muxes) ----------------
 static portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
@@ -26,6 +27,11 @@ static uint8_t latestStatus[dtr::kFrameSize];
 
 // ---- Main-loop state ---------------------------------------------------------
 static dtr::FlightArbiter arbiter;
+#if DTR_IMU_UART
+static dtr::Bno055UartDriver<HardwareSerial> imuDriver;
+#else
+static dtr::Bno055Driver<TwoWire> imuDriver;
+#endif
 #if DTR_BENCH_DRY_RUN
 static dtr::DryRunHal hal;
 #else
@@ -33,9 +39,12 @@ static dtr::LedcPwmHal hal;
 #endif
 static bool outputsReady = false;
 static bool physicalEnable = false;
+static bool prevPhysicalEnable = false;
+static bool prevOutputsReady = false;
 static bool verbose = false;
 static uint32_t lastTickMs = 0;
 static uint32_t lastReportMs = 0;
+static uint32_t lastStatusPubMs = 0;
 static dtr::MotorOutputs lastWritten;
 static bool haveWritten = false;
 static bool hwFaultReported = false;
@@ -56,7 +65,7 @@ static void onI2cReceive(int count) {
   const bool estop = sized && frame[0] == dtr::kMagicE1 && frame[1] == dtr::kVersion &&
                      frame[12] == static_cast<uint8_t>(dtr::Mode::ESTOP) &&
                      frame[dtr::kCrcOffset] == dtr::crc8(frame);
-  portENTER_CRITICAL(&rxMux);
+  portENTER_CRITICAL_SAFE(&rxMux);
   if (estop) estopSticky = true;
   if (sized && rxCount < kRxSlots) {
     memcpy(rxRing[(rxHead + rxCount) % kRxSlots], frame, dtr::kFrameSize);
@@ -64,7 +73,7 @@ static void onI2cReceive(int count) {
   } else {
     ++rxFaultsPending;  // wrong length or ring full (newest dropped)
   }
-  portEXIT_CRITICAL(&rxMux);
+  portEXIT_CRITICAL_SAFE(&rxMux);
 }
 
 // Zero work: serve the prebuilt status. The BCM2835 master cannot tolerate
@@ -72,9 +81,9 @@ static void onI2cReceive(int count) {
 // stretches briefly around this callback: see FLIGHT_INTEGRATION.txt.
 static void onI2cRequest() {
   uint8_t frame[dtr::kFrameSize];
-  portENTER_CRITICAL(&statusMux);
+  portENTER_CRITICAL_SAFE(&statusMux);
   memcpy(frame, latestStatus, dtr::kFrameSize);
-  portEXIT_CRITICAL(&statusMux);
+  portEXIT_CRITICAL_SAFE(&statusMux);
   Wire.write(frame, dtr::kFrameSize);
 }
 
@@ -84,6 +93,7 @@ static void publishStatus(uint32_t now) {
   portENTER_CRITICAL(&statusMux);
   memcpy(latestStatus, frame, dtr::kFrameSize);
   portEXIT_CRITICAL(&statusMux);
+  lastStatusPubMs = now;
 }
 
 // Never blocks: drops the line if the USB/UART buffer cannot take it now.
@@ -147,12 +157,26 @@ static const char* ownerName(dtr::Owner o) {
   return "?";
 }
 
+// Format a float to one decimal place without invoking software double/dtoa.
+static void formatTenths(float v, char* buf, size_t n) {
+  const long tenths = isfinite(v) ? lroundf(v * 10.0f) : 0L;
+  const unsigned long mag = tenths < 0 ? static_cast<unsigned long>(-tenths) : static_cast<unsigned long>(tenths);
+  snprintf(buf, n, "%s%lu.%lu", tenths < 0 ? "-" : "", mag / 10ul, mag % 10ul);
+}
+
 static void reportStatus(uint32_t now) {
+  if (!Serial || Serial.availableForWrite() < 288) return;
   const dtr::MotorOutputs o = arbiter.outputs();
-  char line[320];
+  const dtr::ImuSample imu = arbiter.imu();
+  char gzBuf[16], pitchBuf[16], rollBuf[16];
+  formatTenths(imu.valid ? imu.yaw_rate_deg_s : 0.0f, gzBuf, sizeof(gzBuf));
+  formatTenths(imu.valid ? imu.pitch_deg : 0.0f, pitchBuf, sizeof(pitchBuf));
+  formatTenths(imu.valid ? imu.roll_deg : 0.0f, rollBuf, sizeof(rollBuf));
+  char line[384];
   snprintf(line, sizeof(line),
            "DTR mode=%s owner=%s armed=%d stop=%d pause=%d estop=%d failsafe=%d enable=%d ready=%d "
-           "cycle=%d arm_ms=%lu manual=%d vision=%d session=%08lx epoch=%lu m=%d,%d,%d,%d airframe=%s esc=%s hal=%s hwf=%d rxf=%lu",
+           "cycle=%d arm_ms=%lu manual=%d vision=%d session=%08lx epoch=%lu m=%d,%d,%d,%d airframe=%s esc=%s "
+           "imu=%s gz=%s pitch=%s roll=%s hal=%s hwf=%d rxf=%lu",
            modeName(arbiter.actual_mode(now)), ownerName(arbiter.owner(now)), arbiter.armed() ? 1 : 0,
            arbiter.stopping() ? 1 : 0, arbiter.pause_latched() ? 1 : 0, arbiter.estop_latched() ? 1 : 0,
            arbiter.failsafe_active(now) ? 1 : 0, physicalEnable ? 1 : 0, outputsReady ? 1 : 0,
@@ -161,8 +185,8 @@ static void reportStatus(uint32_t now) {
            static_cast<unsigned long>(arbiter.session()), static_cast<unsigned long>(arbiter.control_epoch()),
            static_cast<int>(o.m[0]), static_cast<int>(o.m[1]), static_cast<int>(o.m[2]),
            static_cast<int>(o.m[3]), DTR_AIRFRAME_4FAN ? "4fan" : "legacy",
-           DTR_ESC_3D_MODE ? "3d" : "1d", hal.name(), hal.hwFault() ? 1 : 0,
-           static_cast<unsigned long>(arbiter.rx_faults()));
+           DTR_ESC_3D_MODE ? "3d" : "1d", dtr::imu_state_name(imuDriver.state()), gzBuf, pitchBuf, rollBuf,
+           hal.name(), hal.hwFault() ? 1 : 0, static_cast<unsigned long>(arbiter.rx_faults()));
   say(line);
 }
 
@@ -211,11 +235,17 @@ static void serviceSerial(uint32_t now) {
 }
 
 void setup() {
+#if defined(ARDUINO_ARCH_ESP32)
+  // Default XIAO ESP32-S3 USB HWCDC TX buffer is 256 B; reportStatus() can reach ~280 B.
+  Serial.setTxBufferSize(512);
+#endif
   Serial.begin(115200);
   pinMode(dtr::ENABLE_PIN, INPUT_PULLUP);
   outputsReady = hal.begin();
   if (!outputsReady) say("PWM attach failed; arming inhibited");
   physicalEnable = digitalRead(dtr::ENABLE_PIN) == LOW;
+  prevPhysicalEnable = physicalEnable;
+  prevOutputsReady = outputsReady;
   const uint32_t now = millis();
   arbiter.update(now, physicalEnable, outputsReady);
   writeOutputs(now, true);
@@ -226,8 +256,18 @@ void setup() {
   Wire.onRequest(onI2cRequest);
   if (!Wire.begin(dtr::I2C_ADDRESS, dtr::SDA_PIN, dtr::SCL_PIN, dtr::I2C_HZ)) {
     outputsReady = false;
+    prevOutputsReady = false;
+    arbiter.update(now, physicalEnable, outputsReady);
+    publishStatus(now);
     say("I2C init failed; arming inhibited");
   }
+#if DTR_IMU_ENABLED
+#if DTR_IMU_UART
+  imuDriver.begin(Serial1, dtr::IMU_UART_RX_PIN, dtr::IMU_UART_TX_PIN, dtr::IMU_UART_BAUD, now);
+#else
+  imuDriver.begin(Wire1, dtr::IMU_SDA_PIN, dtr::IMU_SCL_PIN, dtr::IMU_I2C_HZ, dtr::IMU_I2C_ADDRESS, now);
+#endif
+#endif
 #if DTR_BENCH_DRY_RUN
   say(DTR_AIRFRAME_4FAN
           ? (DTR_ESC_3D_MODE ? "DTR flight driver DRY RUN (4fan, 3D ESC): no PWM attached. Boots PAUSED + disarmed."
@@ -267,14 +307,29 @@ void loop() {
   arbiter.update(now, physicalEnable, outputsReady);
   for (uint8_t i = 0; i < count; ++i) arbiter.on_frame(frames[i], dtr::kFrameSize, now);
   arbiter.update(now, physicalEnable, outputsReady);
+  // Apply D9/E-stop/failsafe cuts to LEDC immediately before any synchronous Wire1 IMU poll.
+  writeOutputs(now, false);
   bool tick = false;
+  uint32_t outNow = now;
   if (dtr::elapsed_ms(now, lastTickMs, dtr::kControlPeriodMs)) {
-    lastTickMs = now;
-    arbiter.control_tick(now);
+#if DTR_IMU_ENABLED
+    arbiter.set_imu(imuDriver.poll(now));
+#endif
+    outNow = millis();
+    lastTickMs += dtr::kControlPeriodMs;
+    if (dtr::elapsed_ms(outNow, lastTickMs, dtr::kControlPeriodMs * 2u)) lastTickMs = outNow;
+    arbiter.control_tick(outNow);
     tick = true;
   }
-  writeOutputs(now, tick);  // cuts apply on this iteration, not the next tick
-  publishStatus(now);
-  serviceSerial(now);
+  // Force periodic disable() retries only when outputs are faulted; otherwise write on change.
+  writeOutputs(outNow, tick && !outputsReady);
+  const bool stateChanged = (physicalEnable != prevPhysicalEnable) || (outputsReady != prevOutputsReady);
+  prevPhysicalEnable = physicalEnable;
+  prevOutputsReady = outputsReady;
+  if (count > 0 || faults > 0 || estop || tick || stateChanged ||
+      dtr::elapsed_ms(outNow, lastStatusPubMs, 10u)) {
+    publishStatus(outNow);
+  }
+  serviceSerial(outNow);
   delay(1);
 }

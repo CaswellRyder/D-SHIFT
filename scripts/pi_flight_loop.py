@@ -19,8 +19,6 @@ from PIL import Image
 from dtr.flight import ColorTracker, Mission, encode, encode_v2, encode_i2c
 from dtr.esp32_link import I2CLink, NullLink
 from dtr.flight_pipeline import FlightPipeline
-from dtr.target_geometry import load_target_sizes
-from dtr.target_vector import VectorCreator
 from dtr.flight_telemetry import add_mapping_arguments, mapping_from_args
 from dtr.goal_square import GOAL_COLORS
 from dtr.search_worker import DEFAULT_BALLOON_LIMIT, ModelSearch, SearchWorker
@@ -68,7 +66,11 @@ class Camera:
         request = self.camera.capture_request()
         try:
             self.last_metadata = request.get_metadata()
-            rgb = cv2.cvtColor(request.make_array("main"), cv2.COLOR_BGR2RGB)  # RGB888 is BGR in memory.
+            rgb = request.make_array("main")
+            if rgb.flags.writeable:
+                cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB, dst=rgb)  # RGB888 is BGR in memory; convert in place.
+            else:
+                rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
         finally:
             request.release()
         return rgb, time.monotonic()
@@ -107,23 +109,33 @@ def summary(values):
 def run(source, worker, tracker, mission, seconds, telemetry=None, link=None):
     link = link or NullLink()
     lines, loop_times, refresh_times, search_ms, lag_ms = [], [], [], [], []
+    commands = Counter()
     pipeline = FlightPipeline(worker, tracker, mission, telemetry=telemetry)
     draft_lines = []
     v2_lines = []
+
+    def send_message(msg):
+        return link.send(encode_i2c(msg))
+
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         rgb, now = source.read()
-        frame = pipeline.step(rgb, now)
-        link.send(encode_i2c(frame["message"]))
+        frame = pipeline.step(rgb, now, on_message=send_message)
         result = frame["search_result"]
         if result is not None:
             refresh_times.append(now)
             search_ms.append(result["search_ms"])
             lag_ms.append((now - result["frame_time"]) * 1000)
-        lines.append(encode(frame["message"]))
-        v2_lines.append(encode_v2(frame["message"]))
-        if 'flight_telemetry' in frame:
-            draft_lines.append(frame['flight_telemetry']['outgoing']['draft_jsonl'])
+        message = frame["message"]
+        commands[message["cmd"]] += 1
+        outgoing = frame.get('flight_telemetry', {}).get('outgoing')
+        if outgoing is not None:
+            lines.append(outgoing['legacy_jsonl'])
+            v2_lines.append(outgoing['wire_v2_jsonl'])
+            draft_lines.append(outgoing['draft_jsonl'])
+        else:
+            lines.append(encode(message))
+            v2_lines.append(encode_v2(message))
         loop_times.append(time.monotonic())
     return lines, dict(link_sent=link.sent, link_errors=link.errors, link_last_error=link.last_error,
         frames=len(loop_times),
@@ -134,7 +146,7 @@ def run(source, worker, tracker, mission, seconds, telemetry=None, link=None):
         search_ms=summary(search_ms),
         result_lag_ms=summary(lag_ms),
         worker_restarts=worker.restarts, worker_errors=worker.errors,
-        commands=dict(Counter(json.loads(line)["cmd"] for line in lines)),
+        commands=dict(commands),
         esp32_draft_lines=draft_lines,
         wire_v2_lines=v2_lines,
     )
@@ -165,34 +177,39 @@ def main():
     draft_log = log.with_name(log.stem + '.esp32-draft.jsonl')
     if log.exists() or draft_log.exists():
         raise FileExistsError('A requested log already exists')
+    cv2.setNumThreads(1)
     telemetry = mapping_from_args(args)
 
-    sizes = load_target_sizes(args.target_sizes)
-    # Connor's vector uses the same lens (and any checkerboard calibration) as telemetry.
-    mission = Mission(args.goal_color, target_sizes=sizes,
-                      vector=VectorCreator(telemetry.lens, sizes))
+    mission = Mission(args.goal_color, target_sizes=telemetry.geometry.sizes,
+                      vector=telemetry.vector_creator())
     if args.phase == "goal":
         mission.captured()
-    worker = SearchWorker(ModelSearch(args.balloon_model, args.goal_model, args.balloon_limit),
+    worker = SearchWorker(ModelSearch(args.balloon_model, args.goal_model, args.balloon_limit,
+                                      cv_threads=1),
                           niceness=args.niceness)
+    source = None
     try:
         worker.start()
         started = time.monotonic()
+        source = Replay(args.replay, args.fps) if args.replay else Camera(args.fps)
         worker.wait_ready()
         ready_s = time.monotonic() - started
-        source = Replay(args.replay, args.fps) if args.replay else Camera(args.fps)
         link = I2CLink(args.i2c_bus, args.i2c_address) if args.i2c_bus is not None else NullLink()
         try:
             lines, report = run(source, worker, ColorTracker(), mission, args.seconds,
                                 telemetry=telemetry, link=link)
         finally:
             link.close()
-            source.close()
     finally:
+        if source is not None:
+            source.close()
         worker.close()
-    log.with_name(log.stem + '-v2.jsonl').write_text(''.join(report.pop('wire_v2_lines')))
-    log.write_text("".join(lines))  # Written after the loop: no disk I/O while timing.
-    draft_log.write_text(''.join(report.pop('esp32_draft_lines')))
+    with log.with_name(log.stem + '-v2.jsonl').open('w', encoding='utf-8') as stream:
+        stream.writelines(report.pop('wire_v2_lines'))
+    with log.open('w', encoding='utf-8') as stream:
+        stream.writelines(lines)  # Written after the loop: no disk I/O while timing.
+    with draft_log.open('w', encoding='utf-8') as stream:
+        stream.writelines(report.pop('esp32_draft_lines'))
     report.update(worker_ready_s=round(ready_s, 2), source="replay" if args.replay else "camera",
                   fps=args.fps, goal_color=args.goal_color, start_phase=args.phase, log=str(log),
                   esp32_draft_log=str(draft_log))

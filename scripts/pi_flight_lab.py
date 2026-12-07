@@ -20,15 +20,12 @@ import time
 from urllib.parse import unquote, urlsplit
 
 import cv2
-import numpy as np
 
 from dtr.flight import ColorTracker, Mission
-from dtr.flight_lab import CaptureBuffer, diagnostic_images, export_capture, validate_capture
+from dtr.flight_lab import CaptureBuffer, export_capture, preview_mask, validate_capture
 from dtr.flight_pipeline import FlightPipeline
 from dtr.raw_capture import spool_capture
 from dtr.lab_rehearsal import Rehearsal, validate_event
-from dtr.target_geometry import load_target_sizes
-from dtr.target_vector import VectorCreator
 from dtr.flight_telemetry import add_mapping_arguments, mapping_from_args, mapping_identity_paths
 from dtr.runtime import resolve_tflite_threads
 from dtr.search_worker import DEFAULT_BALLOON_LIMIT, ModelSearch, SearchWorker
@@ -50,6 +47,26 @@ def jpeg(rgb):
     if not ok:
         raise OSError('Preview encoding failed')
     return base64.b64encode(encoded).decode('ascii')
+
+
+def _deque_metrics(times, refresh):
+    n_t = len(times)
+    if n_t > 1:
+        it = iter(times)
+        first = prev = next(it)
+        max_gap = float('-inf')
+        for cur in it:
+            gap = cur - prev
+            if gap > max_gap:
+                max_gap = gap
+            prev = cur
+        fps = float((n_t - 1) / (prev - first))
+        max_gap_ms = float(max_gap * 1000)
+    else:
+        fps, max_gap_ms = None, None
+    n_r = len(refresh)
+    search_refresh_ms = float((refresh[-1] - refresh[0]) / (n_r - 1) * 1000) if n_r > 1 else None
+    return fps, max_gap_ms, search_refresh_ms
 
 
 class Lab:
@@ -164,15 +181,35 @@ class Lab:
         return self.rehearsal.apply(now, transition)
 
     def telemetry(self):
-        state = self.state(watch=False)
-        result = state['capture'].get('result')
-        if result is not None:
-            state['capture']['result'] = {k: result.get(k) for k in
-                ('id', 'bytes', 'sha256', 'frames', 'created_at', 'source',
-                 'complete', 'export_complete', 'capture_error') if k in result}
-        return {k: state[k] for k in ("source", "ready", "error", "frame_age_ms",
-                "acquisition_age_ms", "phase", "goal_color", "metrics", "flight_telemetry",
-                "capture", "bundle")}
+        self.check_health()
+        with self.lock:
+            now = time.monotonic()
+            stale = now - self.last_frame_at > 3
+            fps, max_gap_ms, search_refresh_ms = _deque_metrics(self.times, self.refresh)
+            capture = self.capture.status(now)
+            result = capture.get('result')
+            if result is not None:
+                capture['result'] = {k: result.get(k) for k in
+                    ('id', 'bytes', 'sha256', 'frames', 'created_at', 'source',
+                     'complete', 'export_complete', 'capture_error') if k in result}
+            return dict(
+                source=self.identities['source'],
+                ready=self.ready and not stale and not self.error,
+                error=self.error,
+                frame_age_ms=(now - self.last_frame_at) * 1000 if self.last_frame_at else None,
+                acquisition_age_ms=((now - self.last_frame_time) * 1000
+                                    if self.last_frame_time is not None else None),
+                phase=self.phase,
+                goal_color=self.goal_color,
+                metrics=dict(fps=fps, max_gap_ms=max_gap_ms,
+                             search_refresh_ms=search_refresh_ms,
+                             search_count=self.search_count,
+                             worker_errors=self.pipeline.worker.errors,
+                             worker_restarts=self.pipeline.worker.restarts),
+                flight_telemetry=self.flight_telemetry if not stale else None,
+                capture=capture,
+                bundle=self.identities.get('bundle'),
+            )
 
     def raw_captures(self):
         result = []
@@ -195,9 +232,7 @@ class Lab:
             if watch:
                 self.watched_at = now
             stale = now - self.last_frame_at > 3
-            gaps = np.diff(self.times)
-            fps = float((len(self.times) - 1) / (self.times[-1] - self.times[0])) if len(self.times) > 1 else None
-            refresh = np.diff(self.refresh)
+            fps, max_gap_ms, search_refresh_ms = _deque_metrics(self.times, self.refresh)
             return dict(ready=self.ready and not stale and not self.error,
                         error=self.error, phase=self.phase, goal_color=self.goal_color,
                         source=self.identities['source'],
@@ -213,8 +248,8 @@ class Lab:
                         frame_age_ms=(now - self.last_frame_at) * 1000 if self.last_frame_at else None,
                         acquisition_age_ms=((now - self.last_frame_time) * 1000
                                             if self.last_frame_time is not None else None),
-                        metrics=dict(fps=fps, max_gap_ms=float(gaps.max() * 1000) if len(gaps) else None,
-                                     search_refresh_ms=float(refresh.mean() * 1000) if len(refresh) else None,
+                        metrics=dict(fps=fps, max_gap_ms=max_gap_ms,
+                                     search_refresh_ms=search_refresh_ms,
                                      search_count=self.search_count,
                                      worker_errors=self.pipeline.worker.errors,
                                      worker_restarts=self.pipeline.worker.restarts),
@@ -255,9 +290,10 @@ class Lab:
                     applied_events = self._apply_rehearsal(now)
                     row = self.pipeline.step(rgb, now)
                     self.phase = 'goal' if self.pipeline.mission.search_phase == 'goal' else 'balloon'
-                    row['rehearsal'] = self.rehearsal.snapshot(now, row,
-                        source=self.identities['source'], frame_sequence=self.sequence + 1)
-                    row['rehearsal']['applied_event_ids'] = applied_events
+                    if self.capture.state == 'capturing':
+                        row['rehearsal'] = self.rehearsal.snapshot(now, row,
+                            source=self.identities['source'], frame_sequence=self.sequence + 1)
+                        row['rehearsal']['applied_event_ids'] = applied_events
                 row['pipeline_ms'] = (time.perf_counter() - started) * 1000
                 row['frame_time'] = now
                 metadata = getattr(self.source, 'last_metadata', {})
@@ -273,6 +309,7 @@ class Lab:
                     self.flight_telemetry = row.get('flight_telemetry')
                     self.last_row, self.last_frame_time = row, now
                     self.sequence += 1
+                    preview_seq = self.sequence
                     self.times.append(row['loop_completed'])
                     if row['search_result'] is not None:
                         self.refresh.append(now)
@@ -296,16 +333,19 @@ class Lab:
                             self.spool_thread.start()
                     else:
                         self._export()
-                        self.times.clear()
-                        self.refresh.clear()
+                        with self.lock:
+                            self.times.clear()
+                            self.refresh.clear()
                 elif preview:
+                    # Compute preview mask and JPEG encoding outside self.lock so
+                    # /api/telemetry (10 Hz) is never stalled behind preview I/O.
+                    mask = preview_mask(rgb, row)
+                    frame_payload = dict(jpeg=jpeg(rgb), mask_jpeg=jpeg(mask), sequence=preview_seq,
+                                         tracks=row['tracks'], message=row['message'],
+                                         flight_telemetry=row.get('flight_telemetry'))
                     with self.lock:
-                        # Capture requests wait for any idle-preview work to finish.
                         if self.capture.state not in BUSY:
-                            mask, _, _ = diagnostic_images(rgb, row)
-                            self.frame = dict(jpeg=jpeg(rgb), mask_jpeg=jpeg(mask), sequence=self.sequence,
-                                              tracks=row['tracks'], message=row['message'],
-                                              flight_telemetry=row.get('flight_telemetry'))
+                            self.frame = frame_payload
                             self.preview_at = now
         except Exception as error:
             with self.lock:
@@ -365,6 +405,13 @@ Promise.all([fetch(base+'summary.json').then(r=>r.json()),fetch(base+'frames.jso
 
 def make_handler(lab, port):
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def setup(self):
+            super().setup()
+            if self.connection is not None:
+                self.connection.settimeout(15)
+
         def log_message(self, *_):
             pass
 
@@ -373,13 +420,16 @@ def make_handler(lab, port):
                 body = json.dumps(body, allow_nan=False).encode()
             elif isinstance(body, str):
                 body = body.encode()
-            self.send_response(code)
-            self.send_header('Content-Type', content_type)
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header('Content-Type', content_type)
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                self.close_connection = True
 
         def valid_host(self):
             return self.headers.get('Host') in (f'localhost:{port}', f'127.0.0.1:{port}')
@@ -408,16 +458,28 @@ def make_handler(lab, port):
                         return self.reply(409, dict(error='Wait until capture/spooling finishes'))
                     lab.active_transfers += 1
                 try:
-                    known = {entry['id'] for entry in lab.raw_captures()}
-                    file = lab.root / parts[1] / 'capture.tar'
-                    if parts[1] not in known or file.parent.is_symlink():
+                    folder = lab.root / parts[1]
+                    summary_file = folder / 'raw-summary.json'
+                    file = folder / 'capture.tar'
+                    valid = False
+                    if (not folder.is_symlink() and not summary_file.is_symlink()
+                            and summary_file.is_file() and not file.is_symlink() and file.is_file()):
+                        try:
+                            entry = json.loads(summary_file.read_text())
+                            valid = entry.get('id') == parts[1]
+                        except (OSError, ValueError):
+                            valid = False
+                    if not valid:
                         return self.reply(404, dict(error='Not found'))
-                    with file.open('rb') as stream:
-                        self.send_response(200)
-                        self.send_header('Content-Type', 'application/x-tar')
-                        self.send_header('Content-Length', str(file.stat().st_size))
-                        self.end_headers()
-                        shutil.copyfileobj(stream, self.wfile, 64 * 1024)
+                    try:
+                        with file.open('rb') as stream:
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'application/x-tar')
+                            self.send_header('Content-Length', str(file.stat().st_size))
+                            self.end_headers()
+                            shutil.copyfileobj(stream, self.wfile, 64 * 1024)
+                    except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                        self.close_connection = True
                     return
                 finally:
                     with lab.lock:
@@ -452,14 +514,17 @@ def make_handler(lab, port):
                 return self.reply(404, dict(error='Not found'))
             types = {'.png': 'image/png', '.json': 'application/json', '.jsonl': 'application/x-ndjson',
                      '.avi': 'video/x-msvideo', '.zip': 'application/zip'}
-            self.send_response(200)
-            self.send_header('Content-Type', types.get(file.suffix, 'application/octet-stream'))
-            self.send_header('Content-Length', str(file.stat().st_size))
-            if file.suffix in ('.zip', '.avi'):
-                self.send_header('Content-Disposition', f'attachment; filename="{parts[1]}{file.suffix}"')
-            self.end_headers()
-            with file.open('rb') as stream:
-                shutil.copyfileobj(stream, self.wfile, 64 * 1024)
+            try:
+                self.send_response(200)
+                self.send_header('Content-Type', types.get(file.suffix, 'application/octet-stream'))
+                self.send_header('Content-Length', str(file.stat().st_size))
+                if file.suffix in ('.zip', '.avi'):
+                    self.send_header('Content-Disposition', f'attachment; filename="{parts[1]}{file.suffix}"')
+                self.end_headers()
+                with file.open('rb') as stream:
+                    shutil.copyfileobj(stream, self.wfile, 64 * 1024)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                self.close_connection = True
 
         def do_POST(self):
             if not self.valid_host() or self.headers.get('X-Lab-Request') != '1':
@@ -602,20 +667,17 @@ def main():
     lab, thread, server, source, ultrasonic = None, None, None, None, None
     try:
         worker.start()
-        worker.wait_ready()
         source = (Replay(args.replay, 20) if args.replay
                   else Camera(20, exposure_ev=args.exposure_ev, awb_mode=args.awb_mode))
-        sizes = load_target_sizes(args.target_sizes)
+        worker.wait_ready()
         capture_gate = None
         if args.ultrasonic_trig is not None and args.ultrasonic_echo is not None:
             ultrasonic = PigpioHCSR04(args.ultrasonic_trig, args.ultrasonic_echo)
             if ultrasonic.start():
                 capture_gate = CaptureProximityGate(threshold_cm=args.ultrasonic_capture_cm)
-        # Connor's vector uses the same lens and calibrated body mount as telemetry.
-        mission = Mission('orange', target_sizes=sizes,
-                          vector=VectorCreator(telemetry.lens, sizes,
-                                               triangle_point_down=not args.triangle_point_up,
-                                               mount=telemetry.geometry.mount))
+        mission = Mission('orange', target_sizes=telemetry.geometry.sizes,
+                          vector=telemetry.vector_creator(
+                              triangle_point_down=not args.triangle_point_up))
         lab = Lab(source, FlightPipeline(worker, ColorTracker(), mission, telemetry=telemetry,
                                          ultrasonic=ultrasonic, capture_gate=capture_gate),
                   args.output, identities, capture_mode=args.capture_mode)

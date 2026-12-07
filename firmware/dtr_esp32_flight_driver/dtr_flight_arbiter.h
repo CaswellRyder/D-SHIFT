@@ -39,6 +39,7 @@
 
 #include "dtr_actuator_hal.h"
 #include "dtr_auto_guidance.h"
+#include "dtr_bno055.h"
 #include "dtr_config.h"
 #include "dtr_flight_protocol.h"
 
@@ -89,6 +90,9 @@ class FlightArbiter {
   void local_estop() { latch_estop(last_epoch_); }
   void local_disarm() { disarm_hard(); }
 
+  // Latest BNO055 IMU sample (optional; only used for AUTO gyro damping when fresh).
+  void set_imu(const ImuSample& sample) { imu_ = sample; }
+
   // Safety state. Cheap; call every loop iteration. Applies hard cuts at once.
   void update(uint32_t now, bool physical_enable, bool outputs_ready) {
     if (!has_phys_sample_ || physical_enable != physical_) {
@@ -123,6 +127,7 @@ class FlightArbiter {
       }
     }
     if (!armed_) leave_auto();
+    if (!vision_fresh(now)) guidance_.cancel_launch();
   }
 
   // 50 Hz guidance + slew. Call every kControlPeriodMs after update().
@@ -150,7 +155,7 @@ class FlightArbiter {
     float lift_rate = kManualLiftSlewPerS;
     float yaw_rate = kManualYawSlewPerS;
     if (armed_ && active_mode_ == Mode::AUTO) {
-      target = guidance_.update(e2v_, vision_fresh(now), now);
+      target = guidance_.update(e2v_, vision_fresh(now), now, imu_for(now));
       fwd_rate = kAutoFwdSlewPerS;
       right_rate = kAutoYawSlewPerS;
       lift_rate = kAutoLiftSlewPerS;
@@ -240,6 +245,10 @@ class FlightArbiter {
   }
   const BodyCmd& body() const { return body_; }
   const AutoGuidance& guidance() const { return guidance_; }
+  const ImuSample& imu() const { return imu_; }
+  bool imu_fresh(uint32_t now) const {
+    return imu_.valid && !elapsed_ms(now, imu_.sample_ms, kImuSampleStaleMs);
+  }
   bool manual_fresh(uint32_t now) const {
     return manual_valid_ && !elapsed_ms(now, manual_rx_ms_, manual_lease_ms_);
   }
@@ -247,6 +256,7 @@ class FlightArbiter {
   bool failsafe_active(uint32_t now) const { return failsafe_ || (has_e1_ && e1_timed_out(now)); }
 
  private:
+  ImuSample imu_for(uint32_t now) const { return imu_fresh(now) ? imu_ : ImuSample(); }
   bool e1_timed_out(uint32_t now) const { return elapsed_ms(now, last_e1_ms_, kE1TimeoutMs + 1); }
   bool auto_window_expired(uint32_t now) const {
     return has_auto_req_ && elapsed_ms(now, auto_req_since_ms_, kAutoEntryWindowMs + 1);
@@ -299,6 +309,10 @@ class FlightArbiter {
     active_mode_ = Mode::AUTO;
     auto_pending_ = false;
     guidance_.reset();
+    if (!launch_done_ && e2v_.phase_enum() == Phase::BALLOON && !e2v_.has(E2_FAN_REQUESTED)) {
+      guidance_.start_launch(now);
+    }
+    launch_done_ = true;
     return true;
   }
   void leave_auto() {
@@ -313,6 +327,7 @@ class FlightArbiter {
     need_arm_release_ = true;
     ++cut_count_;
     armed_ = false;
+    launch_done_ = false;
     stopping_ = false;
     arm_holding_ = false;
     body_ = BodyCmd();
@@ -326,6 +341,7 @@ class FlightArbiter {
     ++cut_count_;
     if (armed_) stopping_ = true;
     armed_ = false;
+    launch_done_ = false;
     arm_holding_ = false;
     body_.fan = 0.0f;
     body_.fan_on = false;
@@ -371,7 +387,7 @@ class FlightArbiter {
       return;
     }
     E1Frame e;
-    const Reject r = decode_e1(p, e);
+    const Reject r = decode_e1(p, e, false);
     // E-stop is honored from any CRC-valid frame, before session/seq checks.
     if (e.requested_mode == static_cast<uint8_t>(Mode::ESTOP)) latch_estop(last_epoch_);
     if (r != Reject::NONE) {
@@ -505,7 +521,7 @@ class FlightArbiter {
       return;
     }
     E2Frame g;
-    const Reject r = decode_e2(p, g);
+    const Reject r = decode_e2(p, g, false);
     if (r != Reject::NONE) {
       set_ack(g.session, g.seq, kMagicE2, AckResult::REJECTED, r);
       return;
@@ -560,6 +576,7 @@ class FlightArbiter {
   uint32_t estop_epoch_ = 0;
   bool failsafe_ = false;
   bool armed_ = false, stopping_ = false;
+  bool launch_done_ = false;
   bool arm_holding_ = false;
   uint32_t arm_hold_since_ = 0, arm_hold_last_ = 0;
   Mode active_mode_ = Mode::MANUAL;  // control mode beneath any latch
@@ -573,6 +590,7 @@ class FlightArbiter {
   BodyCmd manual_cmd_;
   uint32_t manual_rx_ms_ = 0, manual_lease_ms_ = 0;
   AutoGuidance guidance_;
+  ImuSample imu_;
   BodyCmd body_;
   MotorConditioner conditioner_;
   MotorOutputs motor_outputs_;

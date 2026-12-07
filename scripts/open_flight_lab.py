@@ -66,7 +66,7 @@ if pid_file.is_file():
     except (OSError,ValueError):
         pass
 if not running:
-    env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1',PYTHONPATH=str(root/'src')+':'+str(root),OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',DTR_TFLITE_LIBRARY='/home/pacman/dtr-runtime-build-20261006/libtensorflowlite_c.candidate.so')
+    env=dict(os.environ,PYTHONPYCACHEPREFIX='/var/tmp/dtr-pycache',PYTHONPATH=str(root/'src')+':'+str(root),OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',DTR_CV_THREADS='1',MALLOC_ARENA_MAX='2',DTR_TFLITE_LIBRARY='/home/pacman/dtr-runtime-build-20261006/libtensorflowlite_c.candidate.so')
     command=['python3','-u',str(script),'--balloon-model','/home/pacman/flight-loop-20261015/models/green-purple-context.tflite','--goal-model','/home/pacman/flight-loop-lab/models/v1.0.0/goal/student.float.tflite','--output',str(root/'sessions'),'--port',{str(args.port)!r},'--wall-clock-offset-s',{str(offset)!r}]
     with (root/'server.log').open('ab') as log:
         process=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)

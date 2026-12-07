@@ -1,6 +1,7 @@
 package pibridge
 
 import (
+	"bytes"
 	"context"
 	"dtr.local/link/protocol"
 	"encoding/json"
@@ -16,7 +17,9 @@ import (
 
 type Source struct {
 	temp     *float64
+	tempAt   time.Time
 	fetchMu  sync.Mutex
+	fetchBuf bytes.Buffer
 	guidance GuidanceSnapshot
 	mu       sync.RWMutex
 	vision   protocol.Vision
@@ -69,8 +72,9 @@ func (s *Source) Fetch(ctx context.Context) {
 		r, e = s.client.Do(req)
 		if e == nil {
 			defer r.Body.Close()
-			var b []byte
-			b, e = io.ReadAll(io.LimitReader(r.Body, 2*1024*1024+1))
+			s.fetchBuf.Reset()
+			_, e = io.Copy(&s.fetchBuf, io.LimitReader(r.Body, 2*1024*1024+1))
+			b := s.fetchBuf.Bytes()
 			if len(b) > 2*1024*1024 {
 				v.Error = "size_limit"
 			} else if e == nil && r.StatusCode == 200 {
@@ -81,12 +85,19 @@ func (s *Source) Fetch(ctx context.Context) {
 			}
 		}
 	}
-	fetched, temp := time.Now(), cpuTemp()
+	fetched := time.Now()
 	s.mu.Lock()
 	s.vision, s.guidance = v, guidance
-	s.temp = temp
 	s.fetched = fetched
 	s.mu.Unlock()
+	// Read VC4 thermal mailbox after publishing guidance and at most every 2 s.
+	if s.tempAt.IsZero() || fetched.Sub(s.tempAt) >= 2*time.Second {
+		temp := cpuTemp()
+		s.tempAt = fetched
+		s.mu.Lock()
+		s.temp = temp
+		s.mu.Unlock()
+	}
 }
 func (s *Source) Snapshot(now time.Time) protocol.Vision {
 	s.mu.RLock()
@@ -228,9 +239,23 @@ func normalize(raw []byte, started time.Time) (protocol.Vision, GuidanceSnapshot
 		selected.YawDeg = number(vector["yaw_deg"])
 		selected.ElevM = number(vector["elev_m"])
 		selected.TravelM = number(vector["travel_m"])
+		// Publish Cartesian and polar coordinates for the same steering point.
+		if vector != nil {
+			selected.BodyM = nil
+			if selected.YawDeg != nil && selected.ElevM != nil && selected.TravelM != nil {
+				yaw := *selected.YawDeg * math.Pi / 180
+				distance := *selected.TravelM
+				selected.BodyM = &[3]float64{
+					math.Round(distance*math.Cos(yaw)*1000) / 1000,
+					math.Round(distance*math.Sin(yaw)*1000) / 1000,
+					math.Round(*selected.ElevM*1000) / 1000,
+				}
+			}
+		}
 	}
 	v.LensCalibrated = boolean(mapping["lens_calibrated"])
 	v.MountCalibrated = boolean(mapping["mount_calibrated"])
+	v.MountPoseEstimated = boolean(mapping["mount_pose_estimated"])
 	v.FPS = number(obj(m["metrics"])["fps"])
 	ready := boolean(m["ready"])
 	v.Ready = ft != nil && ready != nil && *ready && v.AgeMS != nil && *v.AgeMS >= 0 && *v.AgeMS <= 2000

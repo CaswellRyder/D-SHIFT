@@ -15,6 +15,12 @@ class FlightPipeline:
         self._last_ultrasonic_samples = 0
         self.phase_since = float('-inf')
 
+    def _sample_watermark(self):
+        latest = getattr(self.ultrasonic, 'sample_watermark', None)
+        if latest is not None:
+            self._last_ultrasonic_samples = max(self._last_ultrasonic_samples, latest())
+        return self._last_ultrasonic_samples
+
     def configure(self, phase, goal_color, now):
         if phase not in ('balloon', 'goal'):
             raise ValueError('Choose balloon or goal')
@@ -26,11 +32,12 @@ class FlightPipeline:
         self.mission = mission
         self.tracker.clear()
         if self.capture_gate is not None:
-            self.capture_gate.reset(last_samples=self._last_ultrasonic_samples)
+            self.capture_gate.reset(last_samples=self._sample_watermark())
         self.phase_since = now
 
     def trigger_mission_event(self, event, now):
         """Apply an explicit capture/score transition (operator button or sensor)."""
+        phase = self.mission.phase
         if event == 'captured':
             self.mission.captured()
         elif event == 'scored':
@@ -39,12 +46,14 @@ class FlightPipeline:
             self.mission.capture_failed()
         else:
             raise ValueError('Choose captured, scored, or capture_failed')
+        if self.mission.phase == phase:
+            return
         self.tracker.clear()
         if self.capture_gate is not None:
-            self.capture_gate.reset(last_samples=self._last_ultrasonic_samples)
+            self.capture_gate.reset(last_samples=self._sample_watermark())
         self.phase_since = now
 
-    def step(self, rgb, now):
+    def step(self, rgb, now, on_message=None):
         self.tracker.update(rgb, now)
         result = self.worker.poll()
         if (result is not None and result['phase'] == self.mission.search_phase
@@ -56,24 +65,38 @@ class FlightPipeline:
         phase = self.mission.phase
         ultrasonic_reading = self.ultrasonic.snapshot(now) if self.ultrasonic is not None else None
         if ultrasonic_reading is not None:
-            self._last_ultrasonic_samples = ultrasonic_reading.samples
+            self._last_ultrasonic_samples = max(self._last_ultrasonic_samples,
+                                                ultrasonic_reading.samples)
         ultrasonic_triggered = False
-        if self.capture_gate is not None and ultrasonic_reading is not None:
+        if self.capture_gate is not None:
+            gate_phase = phase
+            if (phase == 'capture'
+                    and now > self.mission.capture_started + self.mission.config.capture_timeout_s):
+                gate_phase = 'balloon'
             balloon_visible = any(
                 t.misses == 0 and t.label in ('green_balloon', 'purple_balloon')
                 for t in self.tracker.tracks
             )
-            if self.capture_gate.update(phase, balloon_visible, ultrasonic_reading, now):
-                self.mission.captured()
-                self.tracker.clear()
-                self.capture_gate.reset(last_samples=self._last_ultrasonic_samples)
-                self.phase_since = now
+            if self.capture_gate.update(gate_phase, balloon_visible, ultrasonic_reading, now,
+                                        capture_started_at=self.mission.capture_started):
+                self.trigger_mission_event('captured', now)
                 ultrasonic_triggered = True
                 phase = self.mission.phase
                 tracks = []
         message = self.mission.step(self.tracker.tracks, now)
+        if on_message is not None:
+            on_message(message)
         if self.mission.phase != phase:
-            self.tracker.clear()
+            if self.capture_gate is not None:
+                if self.mission.phase == 'capture':
+                    self.capture_gate.start_capture(self._sample_watermark())
+                elif phase == 'capture':
+                    self.capture_gate.reset(last_samples=self._sample_watermark())
+            if phase == 'balloon' and self.mission.phase == 'capture':
+                active = self.mission.selected_track_id
+                self.tracker.tracks[:] = [track for track in self.tracker.tracks if track.id == active]
+            else:
+                self.tracker.clear()
             self.phase_since = now
         submitted = self.worker.submit(rgb, now, self.mission.search_phase)
         row = dict(message=message, tracks=tracks, search_result=result,

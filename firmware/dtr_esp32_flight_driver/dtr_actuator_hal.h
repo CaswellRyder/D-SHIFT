@@ -104,6 +104,7 @@ class MotorConditioner {
   void reset() {
     for (int i = 0; i < kMotorCount; ++i) {
       active_dir_[i] = 0;
+      last_dir_[i] = 0;
       pending_dir_[i] = 0;
       zero_since_ms_[i] = 0;
     }
@@ -132,35 +133,33 @@ class MotorConditioner {
         continue;
       }
       if (active_dir_[i] != 0 && want_dir != active_dir_[i]) {
-        // Crossing zero: hold neutral for kZeroCrossDwellMs before reversing.
+        // Direct sign flip: hold neutral for kZeroCrossDwellMs before reversing.
         active_dir_[i] = 0;
         pending_dir_[i] = want_dir;
         zero_since_ms_[i] = now;
         out.m[i] = 0;
         continue;
       }
-      if (active_dir_[i] == 0 && pending_dir_[i] != 0) {
-        if (pending_dir_[i] != want_dir) {
-          // Operator flipped back to original direction: clear dwell and resume.
-          pending_dir_[i] = 0;
-          active_dir_[i] = want_dir;
-          out.m[i] = to_signed_milli(shaped);
-          continue;
-        }
+      if (active_dir_[i] == 0 && last_dir_[i] != 0 && want_dir == -last_dir_[i]) {
+        // Reversing either directly or after passing through the +/-deadband at zero.
         const bool dwell_ok = elapsed_ms(now, zero_since_ms_[i], kZeroCrossDwellMs);
         const bool stagger_ok = !has_reversal_ || elapsed_ms(now, last_reversal_ms_, kReversalStaggerMs);
         if (!dwell_ok || !stagger_ok) {
+          pending_dir_[i] = want_dir;
           out.m[i] = 0;
           continue;
         }
         active_dir_[i] = want_dir;
+        last_dir_[i] = want_dir;
         pending_dir_[i] = 0;
         has_reversal_ = true;
         last_reversal_ms_ = now;
         out.m[i] = to_signed_milli(shaped);
         continue;
       }
+      pending_dir_[i] = 0;
       active_dir_[i] = want_dir;
+      last_dir_[i] = want_dir;
       out.m[i] = to_signed_milli(shaped);
     }
     return out;
@@ -170,6 +169,7 @@ class MotorConditioner {
 
  private:
   int8_t active_dir_[kMotorCount] = {0, 0, 0, 0};
+  int8_t last_dir_[kMotorCount] = {0, 0, 0, 0};
   int8_t pending_dir_[kMotorCount] = {0, 0, 0, 0};
   uint32_t zero_since_ms_[kMotorCount] = {0, 0, 0, 0};
   bool has_reversal_ = false;
@@ -256,6 +256,8 @@ class LedcPwmHal : public ActuatorHal {
     bool ok = true;
     for (int i = 0; i < kMotorCount; ++i) {
       attached_[i] = ledcAttach(static_cast<uint8_t>(ESC_PIN[i]), PWM_HZ, PWM_BITS);
+      has_duty_[i] = false;
+      last_duty_[i] = 0;
       if (!attached_[i]) ok = false;
     }
     MotorOutputs idle;
@@ -267,8 +269,15 @@ class LedcPwmHal : public ActuatorHal {
   bool write(const MotorOutputs& o) override {
     bool ok = true;
     for (int i = 0; i < kMotorCount; ++i) {
-      if (attached_[i] && ledcWrite(pin(i), duty_for_pulse_us(pulse_us_for_channel(i, o.m[i])))) {
+      const uint32_t duty = duty_for_pulse_us(pulse_us_for_channel(i, o.m[i]));
+      if (attached_[i] && has_duty_[i] && last_duty_[i] == duty) {
         last.m[i] = o.m[i];
+        continue;
+      }
+      if (attached_[i] && ledcWrite(pin(i), duty)) {
+        last.m[i] = o.m[i];
+        last_duty_[i] = duty;
+        has_duty_[i] = true;
         continue;
       }
       ok = false;
@@ -292,7 +301,12 @@ class LedcPwmHal : public ActuatorHal {
   // Idle pulse (1500 us in 3D, 1000 us in 1D), or independent cutoff on failure.
   bool idle_channel(int i) {
     last.m[i] = 0;
-    if (attached_[i] && ledcWrite(pin(i), duty_for_pulse_us(idle_pulse_us_for_channel(i)))) return true;
+    const uint32_t duty = duty_for_pulse_us(idle_pulse_us_for_channel(i));
+    if (attached_[i] && ledcWrite(pin(i), duty)) {
+      last_duty_[i] = duty;
+      has_duty_[i] = true;
+      return true;
+    }
     hard_cut(i);
     return false;
   }
@@ -300,11 +314,14 @@ class LedcPwmHal : public ActuatorHal {
   void hard_cut(int i) {
     if (attached_[i]) ledcDetach(pin(i));
     attached_[i] = false;
+    has_duty_[i] = false;
     pinMode(pin(i), OUTPUT);
     digitalWrite(pin(i), LOW);
     hw_fault_ = true;
   }
   bool attached_[kMotorCount] = {false, false, false, false};
+  uint32_t last_duty_[kMotorCount] = {0, 0, 0, 0};
+  bool has_duty_[kMotorCount] = {false, false, false, false};
   bool hw_fault_ = false;
 };
 #endif
