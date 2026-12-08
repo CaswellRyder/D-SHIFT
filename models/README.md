@@ -7,7 +7,9 @@ a tagged release in place; new weights ship under a new version directory.
 
 Matches the exact model pair deployed on the Raspberry Pi Zero 2 W (`arm64`) for
 December 2026 bench and flight integration (`1.62 ms/crop` goal, `1.63 ms/crop`
-balloon on 1 thread):
+balloon on 1 thread). Like `v1.0.0`, every manifest and metadata sidecar keeps
+`deployment_approved: false` so callers must opt in explicitly (`--allow-unvalidated`)
+and verify detections under venue lighting:
 
 | Task | Model | Validation crop acc. | Files |
 | --- | --- | ---: | --- |
@@ -31,7 +33,8 @@ artifacts and dataset manifest hashes. Larger MobileNetV4-Conv-Small Keras teach
 cross-compiled ARMv6/ARM64 TensorFlow Lite C libraries are hosted on Hugging Face Hub
 ([CaswellRyder/d-shift-models](https://huggingface.co/CaswellRyder/d-shift-models))
 and [GitHub Releases](https://github.com/CaswellRyder/d-shift/releases). The cleaned,
-leak-free grouped training/validation/test dataset (CC BY 4.0) is hosted at
+deduplicated, filename/time-block grouped dataset (CC BY 4.0; recording-session
+independence unverified) is hosted at
 [CaswellRyder/d-shift-dtr-vision](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision).
 Keep raw dataset images and flight recordings outside Git.
 

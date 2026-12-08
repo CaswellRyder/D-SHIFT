@@ -1,6 +1,10 @@
-# On a 64-bit Pi Zero 2 W, use output/sd-rebuild-20261129/install_zero2w_runtime.sh
-# to install this unit as ~/.config/systemd/user/dtr-camera-lab.service together
-# with the matching upgraded scripts/pi_flight_lab.py and src/dtr/ runtime files.
+# Example systemd user unit for a 64-bit Raspberry Pi Zero 2 W (arm64).
+# Copy to ~/.config/systemd/user/dtr-camera-lab.service and replace the example
+# paths below with your install directory containing scripts/pi_flight_lab.py,
+# src/dtr/, the v1.1.0 models + .json sidecars, the arm64 libtensorflowlite_c.so
+# runtime (build via scripts/tflite_rebuild/build-arm64.sh or download from
+# https://huggingface.co/CaswellRyder/d-shift-models), and configs/ (omit
+# --lens-calibration if using the built-in equidistant lens estimate).
 [Unit]
 Description=DTR stationary camera recorder on Raspberry Pi Zero 2 W (arm64)
 StartLimitIntervalSec=0

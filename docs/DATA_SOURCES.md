@@ -2,9 +2,10 @@
 
 The flight stack and `models/v1.0.0/` use green and purple balloons and
 orange and yellow goals. The V10/V11 export below is that same label set.
-A later red/blue public-photo bootstrap is written up in
-`../research/balloon-red-blue-20261008/RETRAINING.md`. It does not replace the
-v1 balloon student. Never rename green or purple logits to red or blue. See
+A later red/blue public-photo bootstrap (kept in the local research archive under
+`research/balloon-red-blue-20261008/`, outside Git) explored an alternative
+red/blue balloon taxonomy. It does not replace the `v1.0.0` or `v1.1.0` balloon
+students. Never rename green or purple logits to red or blue. See
 [target taxonomy](TARGET_TAXONOMY.md).
 
 Update 2026-10-03: authorized export access allowed the COCO download of

@@ -29,7 +29,7 @@ where = ["src"]
 dtr = ["static/*.html", "static/*.css", "static/*.js"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "scripts/test_ultrasonic_capture.py", "scripts/test_sim_blimp_plant.py"]
+testpaths = ["tests", "scripts/test_ultrasonic_capture.py", "scripts/test_sim_blimp_plant.py", "lab_kit/Laptop/tests"]
 norecursedirs = ["experiments", "archive", "legacy", "underdeck-mount", "output", "artifacts", "research"]
 pythonpath = ["."]
 

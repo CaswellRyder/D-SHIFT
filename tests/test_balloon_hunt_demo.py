@@ -3,7 +3,6 @@ from collections import Counter
 import csv
 import json
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 import sys
@@ -310,69 +309,3 @@ def test_existing_enum_order_and_d7_codec_remain_separate():
     assert len(packet) == 20 and decode_i2c(packet)["seq"] == 321
     with pytest.raises(ValueError):
         demo.decode_sim(packet)
-
-
-def test_portable_cpp_contract_matches_e1_e2_bytes(tmp_path, records):
-    compiler = shutil.which("clang++") or shutil.which("g++")
-    if compiler is None:
-        pytest.skip("Host C++ compiler unavailable; no board compiler required")
-    header = ROOT / "firmware/legacy/esp32_command_contract/command_contract.h"
-    if not header.exists():
-        pytest.skip("Legacy v1 command_contract.h not present in clean checkout")
-    # Header alone provides only portable fixed-width types, layout and CRC.
-    cpp = tmp_path / "contract.cpp"
-    cpp.write_text('''
-#include "firmware/legacy/esp32_command_contract/command_contract.h"
-#include <cstdio>
-#include <cstring>
-using namespace dtr_command_contract;
-int main() {
-  const uint16_t endian = 1;
-  if (*reinterpret_cast<const uint8_t*>(&endian) != 1) return 77;
-  OperatorPacket op = {};
-  op.magic = kOperatorMagic; op.version = kVersion; op.session = 0x13572468;
-  op.op = static_cast<uint8_t>(OperatorOp::MODE_SHADOW);
-  op.requested_sim_mode = static_cast<uint8_t>(SimMode::SHADOW);
-  op.ttl_10ms = kDefaultTtl10ms;
-  op.crc = crc8(reinterpret_cast<const uint8_t*>(&op));
-  SimPacket sim = {};
-  sim.magic = kSimMagic; sim.version = kVersion; sim.session = 0x13572468;
-  sim.seq = 179; sim.source = kSimSource;
-  sim.cmd = static_cast<uint8_t>(Command::TRACK);
-  sim.phase = static_cast<uint8_t>(Phase::BALLOON);
-  sim.label = static_cast<uint8_t>(Label::GREEN_BALLOON);
-  sim.flags = YAW_VALID | ELEV_VALID | TRAVEL_VALID;
-  sim.yaw_cd = -400; sim.elev_cm = 0; sim.travel_cm = 200;
-  sim.age_ms = 150; sim.lost_100ms = kNotLost;
-  sim.crc = crc8(reinterpret_cast<const uint8_t*>(&sim));
-  const uint8_t* packets[] = {reinterpret_cast<const uint8_t*>(&op),
-                             reinterpret_cast<const uint8_t*>(&sim)};
-  for (const uint8_t* packet : packets) {
-    for (size_t i = 0; i < kPacketSize; ++i) std::printf("%02x", packet[i]);
-    std::printf("\\n");
-  }
-  StatusPacket status = {};
-  status.magic = kStatusMagic; status.version = kVersion; status.session = 0x13572468;
-  status.ack_seq = 179; status.ack_magic = kSimMagic;
-  status.result = static_cast<uint8_t>(AckResult::SHADOW_LOGGED);
-  status.actual_sim_mode = static_cast<uint8_t>(SimMode::SHADOW);
-  status.owner = static_cast<uint8_t>(Owner::PILOT);
-  status.flags = FAILSAFE; status.operator_age_ms = 50; status.sim_age_ms = 100;
-  status.last_operator_seq = 7; status.last_sim_seq = 179;
-  status.crc = crc8(reinterpret_cast<const uint8_t*>(&status));
-  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&status);
-  for (size_t i = 0; i < kPacketSize; ++i) std::printf("%02x", bytes[i]);
-  std::printf("\\n");
-}
-''')
-    binary = tmp_path / "contract"
-    subprocess.run([compiler, "-std=c++11", "-Wall", "-Wextra", "-Werror", "-pedantic",
-                    "-I", str(ROOT), str(cpp), "-o", str(binary)], check=True, capture_output=True)
-    result = subprocess.run([str(binary)], text=True, capture_output=True)
-    if result.returncode == 77:
-        pytest.skip("Struct byte comparison requires little endian host")
-    assert result.returncode == 0, result.stderr
-    status = struct.pack("<BBIHBBBBBBHHHHB", 0xE3, 1, demo.DEFAULT_SESSION, 179,
-                         0xE2, 3, 0, 1, 1, 2, 50, 100, 7, 179, 0)
-    assert result.stdout.splitlines() == [SHADOW_PACKET, records[179]["packet_hex"],
-                                         (status + bytes([demo.crc8(status)])).hex()]

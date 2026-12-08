@@ -176,8 +176,9 @@ CC BY 4.0 grouped dataset are published on Hugging Face Hub:
 
 Each model's `.json` metadata records input size, color order, pixel range,
 normalization, quantization parameters, output type, threshold, checksum, teacher
-checksum and training manifest checksum. The runtime refuses a model whose metadata
-or hash does not match unless it is explicitly told to allow unvalidated models.
+checksum and training manifest checksum. `src/dtr/runtime.py` always verifies the
+file SHA-256 and metadata schema; `--allow-unvalidated` bypasses only the
+`deployment_approved: false` gate.
 
 Validation results from `report.json`:
 

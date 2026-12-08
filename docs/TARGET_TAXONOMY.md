@@ -32,7 +32,7 @@ development evaluation. The reservation is
 HSV proposal bands suggest regions. They do not prove a balloon identity.
 Orange goals and other warm objects still need the classifier to reject them.
 
-The public-photo red/blue bootstrap written up under
-`research/balloon-red-blue-20261008/` is a research candidate. It is not
-`models/v1.0.0/`. Generated foil scenes that contain green and purple balloons
-keep those labels. They are not red/blue positive evidence.
+The historical public-photo red/blue bootstrap (archived locally outside Git under
+`research/balloon-red-blue-20261008/`) was a separate research branch. It is not
+`models/v1.0.0/` or `models/v1.1.0/`. Generated foil scenes that contain green and
+purple balloons keep those labels. They are not red/blue positive evidence.

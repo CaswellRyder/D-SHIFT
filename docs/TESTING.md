@@ -16,10 +16,11 @@ and the 12-candidate processing budget did not change for this viewer pass.
 
 ## Local viewer with included models
 
-Use the explicit model paths in the [current README](../README.md). The examples
-below document an older teacher-backed viewer that needs local research outputs.
-They are not a fresh-clone default. Keep the service bound to localhost and use
-your browser's camera permission on the same computer. The former private proxy
+Run `make webcam` from the repository root to launch `webcam_app.py` with the
+committed `models/v1.1.0/{goal,balloon}/student.float.tflite` flight pair. The
+examples below document an older teacher-backed viewer that needs local research
+outputs and are not a fresh-clone default. Keep the service bound to localhost and
+use your browser's camera permission on the same computer. The former private proxy
 setup is not a public access route and is omitted from this guide.
 
 ## Current state and how to launch
@@ -149,7 +150,9 @@ Receipts are under `data/roboflow-dtr-v10-grouped/`:
 - `full-frame-validation-v2.json`: per-class metrics and per-frame accepted detections.
 - The intermediate proposal receipts are development attempts, not final results.
 
-To reproduce, with new output names:
+To reproduce that October 2026 baseline from a `v1.0.0` tag checkout (with the
+grouped Roboflow V10 dataset under `data/roboflow-dtr-v10-grouped/coco`), using
+fresh output names:
 
 ```bash
 .venv/bin/python scripts/evaluate_dtr_proposals.py \
@@ -195,7 +198,8 @@ Receipts:
 - `configs/proposal-negative-review-20261005.json` ties the automated review decisions to the
   review-queue checksums.
 
-To reproduce the comparison with fresh output names:
+To reproduce that October 2026 teacher comparison from a `v1.0.0` tag checkout (with
+local teacher checkpoints under `runs/` and grouped V10 data under `data/`):
 
 ```bash
 .venv/bin/python scripts/evaluate_dtr_frames.py \
@@ -282,7 +286,8 @@ activation. We looked at the screenshots. That visual check caught rejected IDs 
 labels, so accepted labels are now drawn last. That pass did not exercise a physical
 camera or the Pi.
 
-To reproduce into new output paths:
+To reproduce that October 2026 duplicate-suppression ablation from a `v1.0.0` tag
+checkout (with local teacher checkpoints under `runs/` and grouped V10 data):
 
 ```bash
 .venv/bin/python scripts/evaluate_dtr_frames.py \

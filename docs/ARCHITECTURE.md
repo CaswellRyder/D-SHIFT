@@ -10,9 +10,9 @@ the mode arbiter. The operator uses a laptop console on the Pi hotspot.
 | Flight link on the Pi | `network/service/start-pi-link.sh`, `network/pibridge/` | System service `dtr-pi-link.service`. Authenticated UDP to the laptop. Forwards I2C v2 when `/dev/i2c-1` is available. |
 | Flight controller | `firmware/dtr_esp32_flight_driver/` | Mode arbiter, 3D ESC outputs, BNO055 yaw damping, launch climb, search, capture, and score. |
 | Operator console | `network/laptop/web/` | `http://127.0.0.1:8782`. Goal color, Autonomous, manual takeover, live 3D map (`spatial.js`), mission timeline. |
-| Models | `src/dtr/models.py`, `models/v1.0.0/` | MobileNetV4 teacher and the frozen tiny/context students. |
+| Models | `src/dtr/models.py`, `models/v1.1.0/`, `models/v1.0.0/` | MobileNetV4 teacher, flight-deployed `v1.1.0` Context-16K FP32 pair, and frozen `v1.0.0` baseline. |
 | Teacher training | `src/dtr/teacher_training.py` | Fine-tuning and checkpoint handling. |
-| Distillation | `scripts/distill_pi_student.py` | Reviewed crops, frozen teacher targets, student fitting, and export. |
+| Distillation | `src/dtr/training.py` (historical CLI at tag `v1.0.0`: `scripts/distill_pi_student.py`) | Reviewed crops, frozen teacher targets, student fitting, and export. |
 | Runtime | `src/dtr/runtime.py`, `src/dtr/native_tflite.py` | Metadata and hash checks, preprocessing, native TFLite. The Zero 2 W uses the arm64 library. The v1 release also shipped an ARMv6 runtime for the original Zero W. |
 
 The [flight-loop guide](FLIGHT_LOOP.md) covers mission messages. The
@@ -30,14 +30,13 @@ for artifact integrity, and a separate checkout of tag `v1.0.0` with
 `scripts/verify_release.py` for strict source identity. Do not refresh frozen
 hashes to fit later source.
 
-v1.0.0 selects the goal student D-SHIFT Context-16K (FP32, 16,183 parameters,
-`models/v1.0.0/goal/student.float.tflite`) and the balloon student Tiny-6K
-(INT8, 6,131 parameters, `models/v1.0.0/balloon/student.int8.tflite`). The
-balloon student classes are green and purple. The manifest records
-`deployment_approved: false` for that research snapshot. The camera-lab example
-loads whatever `balloon.tflite` and `goal.tflite` paths you pass on the Pi.
-The frozen release copies stay under `models/v1.0.0/`. Do not edit them to
-match a later tree.
+`models/v1.1.0/` ships the flight-deployed pair (Context-16K FP32 green/purple balloon
+with red/blue drone hard negatives + unchanged `v1.0.0` Context-16K FP32 goal).
+`v1.0.0` preserves the original research snapshot (`models/v1.0.0/goal/student.float.tflite`
+and Tiny-6K INT8 `models/v1.0.0/balloon/student.int8.tflite`). Both manifests record
+`deployment_approved: false`. The camera-lab example loads whatever `balloon.tflite`
+and `goal.tflite` paths you pass on the Pi. The frozen release copies stay under
+`models/v1.0.0/` and `models/v1.1.0/`. Do not edit frozen weights in place.
 
 ## Research branches
 

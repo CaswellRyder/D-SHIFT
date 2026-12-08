@@ -35,8 +35,8 @@ Pause/E-stop controls, and the proposed search coordinator are separate work.
 They are not attributed to this original submission. No changes to those runtime
 paths are made by preserving this file.
 
-The archived lost-search readiness notes explicitly separate Connor's
-implementation, existing project behaviour and separate runtime additions.
+The local archived lost-search readiness notes (outside Git) explicitly separate
+Connor's implementation, existing project behaviour and separate runtime additions.
 Future adaptations should live in a separately named module and cite
 this original. Keep this file unchanged so reviews can identify exactly what
 Connor supplied.

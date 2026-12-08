@@ -92,12 +92,25 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o pi-link ./cmd/pi-link
 Copy it, `start-pi-link.sh` and the 32-byte `ground.key` (mode `0600`) into the service
 directory.
 
-### Models
+### Models and Pi prerequisites
 
-Copy `models/v1.0.0/balloon/student.int8.tflite` and
-`models/v1.0.0/goal/student.float.tflite` (with their `.json` metadata) and the
-`configs/` files the service references. Run
-`python3 scripts/verify_current_models.py` on the source tree before copying.
+The `dtr-camera-lab-zero2w.service.example` template expects an install directory
+holding:
+
+1. **Source:** `scripts/pi_flight_lab.py`, `scripts/lab_session.py`, and `src/dtr/`.
+2. **Models (`v1.1.0` flight pair):** copy `models/v1.1.0/balloon/student.float.tflite`
+   and `models/v1.1.0/goal/student.float.tflite` **together with their adjacent
+   `.json` metadata sidecars** (matching `models/v1.1.0/manifest.json` and
+   `make webcam`). Run `python3 scripts/verify_current_models.py` on the source tree
+   before copying.
+3. **ARM64 TensorFlow Lite C runtime (`DTR_TFLITE_LIBRARY`):** build
+   `libtensorflowlite_c.so` with `scripts/tflite_rebuild/build-arm64.sh` or download
+   `runtimes/arm64/libtensorflowlite_c.so` from
+   [CaswellRyder/d-shift-models](https://huggingface.co/CaswellRyder/d-shift-models).
+4. **Configs & lens calibration:** copy `configs/camera_mount*.json`,
+   `configs/target_sizes.json`, and your `lens-calibration.json` generated with
+   `scripts/calibrate_lens.py` (or omit `--lens-calibration` to fall back to the
+   nominal equidistant lens estimate).
 
 ## XIAO ESP32-S3 firmware
 

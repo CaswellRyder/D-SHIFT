@@ -22,7 +22,7 @@ flowchart LR
 - **Flight mode bar:** One-click `Manual` and `Autonomous` switching, `Yellow Goal` / `Orange Goal` selection, `Pause (Esc)`, `E-stop`, `Resume`, `Reset E-stop`, and `Disarm`. Pressing `Space` in Autonomous immediately takes over manual control.
 - **Live 3D spatial target map (`web/spatial.js`):** Interactive body-frame 3D floor grid (`1 m` cells, orbit drag plus `3D`, `Top`, and `Side` presets) displaying the blimp FOV frustum, color-coded balloon/goal markers (`body_m` `[forward, right, up]`), altitude drop-lines, fading tracking trail, avoid hazards, and a `320x240` camera reticle inset.
 - **Mission brain & timeline:** Live 6-stage stepper (`Search -> Track -> Capture -> Caught! -> Seek Goal -> Score`), capture/score counters, and timestamped transition log.
-- **Manual control & arming:** Hold `Space` or `Hold to arm` at neutral for 2 seconds with `D9` closed to arm, then fly `W/S`, `A/D`, `Q/E`, `R/F`, and `Z/X` (capture suction / blow).
+- **Manual control & arming:** Select **Resume** if paused, close `D9`, check **Enable controls**, and hold `Space` or `Hold to arm` at neutral for 2 seconds to arm, then fly `W/S`, `A/D`, `Q/E`, `R/F`, and `Z/X` (capture suction / blow).
 
 ## Build and Test
 

@@ -9,7 +9,9 @@ four layers, from fastest to slowest:
 3. **Hardware bench checks** on the real Pi and XIAO with props off.
 4. **Tethered flight checkout**, one capability at a time.
 
-All of layer 1 runs in CI (`.github/workflows/ci.yml`) on every push.
+All tracked layer 1 host suites run in CI (`.github/workflows/ci.yml`) on every push
+(local-only tests that require external datasets, the isolated YOLO detector venv, or
+local Pi SD-kit builds skip automatically in clean checkouts).
 
 ## Host test suites
 
@@ -22,9 +24,10 @@ make smoke   # verify_current_models.py --smoke
 ```
 
 Python must be `>=3.11,<3.13`. The dev extras pin `ruff 0.11.2` and `pytest 8.3.5`.
-`pytest` collects `tests/` plus `scripts/test_ultrasonic_capture.py` and
-`scripts/test_sim_blimp_plant.py`. CI also runs `python3 scripts/verify_current_models.py`
-to check the frozen v1.0.0 model bytes against `manifest.json`.
+`pytest` collects `tests/`, `scripts/test_ultrasonic_capture.py`,
+`scripts/test_sim_blimp_plant.py`, and `lab_kit/Laptop/tests/`. CI also runs
+`python3 scripts/verify_current_models.py` to check all committed model bytes
+(`v1.0.0` and `v1.1.0`) against their `manifest.json` files.
 
 Notable suites:
 
@@ -108,7 +111,8 @@ C++17 host compiler.
 ### Camera flight simulation (Python)
 
 `scripts/sim_camera_flight.py` combines the paired XIAO dry run with a moving
-synthetic camera and the frozen Pi inference:
+synthetic camera and the tracked `models/v1.1.0/` inference weights (using the
+built-in ideal equidistant lens estimate unless `--pi-bundle` is supplied):
 
 ```sh
 .venv/bin/python -m scripts.sim_camera_flight --output /tmp/camera-flight
@@ -121,7 +125,7 @@ synthetic camera and the frozen Pi inference:
 | `--auto-feedback` | Test the first vertical AUTO response (triangle scenes only) |
 | `--camera-mount` | Use a camera mount JSON from `configs/` |
 | `--serve` | Run only the loopback physics and camera service for a distributed test |
-| `--pi-bundle` | Use an extracted Pi bundle's `models/` and `configs/` |
+| `--pi-bundle` | Override defaults with an extracted Pi Bundle containing `models/{balloon,goal}.{tflite,json}` and `configs/{lens-calibration,camera_mount,target_sizes}.json` |
 
 The plant in `sim_blimp_plant.py` uses **+Y left** (the rest of the project uses +Y
 right), and its mass, drag, buoyancy and thrust values are stated assumptions, not
@@ -182,7 +186,8 @@ step 7.
    `esp_status.mode = pause`. Run the clock-stretch check here. Then `verbose on` for
    60 s with D9 still open: `imu=ok` should stay steady, `gz` should sit near zero at
    rest and go positive when you turn the nose right.
-3. **Arm.** Close D9 (`enable=1`), Resume, hold Arm for 2 s, check `armed=1`.
+3. **Arm.** Close D9 (`enable=1`), click **Resume**, check **Enable controls**, hold
+   **Arm** (or **Space**) at neutral for 2 s, and confirm `armed=1`.
 4. **Axis signs.** Confirm each signed motor value, then release and watch all four
    ramp to 0:
 

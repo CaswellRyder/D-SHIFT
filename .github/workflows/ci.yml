@@ -61,8 +61,8 @@ jobs:
         run: |
           go test -race ./...
           go vet ./...
-      - name: Dashboard control regressions
-        run: node --test network/laptop/web/*.test.mjs
+      - name: Dashboard and viewer policy regressions
+        run: node --test tests/frame-policy.test.cjs tests/goal-view.test.cjs network/laptop/web/*.test.mjs
       - name: Firmware state and contract regressions
         run: scripts/test_flight_driver.sh
       - name: Pi Zero 2 W build

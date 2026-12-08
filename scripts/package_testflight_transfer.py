@@ -139,7 +139,8 @@ def snapshot_sources(repo, folder):
     for dirname, suffixes in SOURCE_TREES.items():
         for path in sorted((repo / dirname).rglob('*')):
             if path.is_file() and path.suffix in suffixes and not any(
-                    part in ('__pycache__', 'bin', '.runtime') for part in path.parts):
+                    part in ('__pycache__', 'bin', '.runtime', 'legacy', 'experiments')
+                    for part in path.parts):
                 selected.append(path)
     for name in SCRIPT_NAMES:
         path = repo / 'scripts' / name

@@ -15,10 +15,11 @@ Homebrew, or a repository checkout on the laptop.
 5. The browser opens **http://127.0.0.1:8782** after this station owns the
    listener and the HTTP endpoint answers.
 6. Pick **Yellow Goal** or **Orange Goal**. Select **Resume** if paused, close
-   D9, then hold **Arm** for 2 s. **Autonomous** starts hands-free flight: the
-   ESP32 launch climb, right-blade search, capture, goal entry, blow-out, and
-   the return to balloon search. Space takes over manual control. Control-C in
-   the station Terminal stops this session.
+   D9, check **Enable controls**, then hold **Arm** (or **Space**) at neutral
+   for 2 s. **Autonomous** starts hands-free flight: the ESP32 launch climb,
+   right-blade search, capture, goal entry, blow-out, and the return to balloon
+   search. Space takes over manual control. Control-C in the station Terminal
+   stops this session.
 
 The live 3D map and the mission timeline on that page are
 `network/laptop/web/spatial.js`. `POST /api/launch` is still rejected. Start

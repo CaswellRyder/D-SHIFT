@@ -25,11 +25,9 @@ from dtr.search_worker import DEFAULT_BALLOON_LIMIT, FRAME_SHAPE, ModelSearch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PARITY_INPUTS = ROOT / 'output/tflite-arm64-20261201/inputs'
-PI_BUNDLE = ROOT / 'artifacts/lab-practice-20261109/Find Target Practice Kit/Pi Bundle'
-BALLOON_MODEL = PARITY_INPUTS / 'balloon.tflite'
-GOAL_MODEL = PARITY_INPUTS / 'goal.tflite'
-LENS_CALIBRATION = PI_BUNDLE / 'configs/lens-calibration.json'
+BALLOON_MODEL = ROOT / 'models/v1.1.0/balloon/student.float.tflite'
+GOAL_MODEL = ROOT / 'models/v1.1.0/goal/student.float.tflite'
+LENS_CALIBRATION = None
 CAMERA_MOUNT = ROOT / 'configs/camera_mount.json'
 TARGET_SIZES = ROOT / 'configs/target_sizes.json'
 FRAME_SIZE = (FRAME_SHAPE[1], FRAME_SHAPE[0])

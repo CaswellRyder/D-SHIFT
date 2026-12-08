@@ -14,13 +14,13 @@ live arena flight, the table says so explicitly.
 
 | Metric | Early semester (Oct 5, Pi Zero W) | Final system (Dec 6, Pi Zero 2 W) | Change |
 | --- | ---: | ---: | ---: |
-| Single 64x64 CNN crop latency (Context-16K FP32) | 63.82 ms (85.77 ms INT8) | 1.62 ms (1 thread, ARM64) | 39.4x faster (52.9x vs INT8) |
-| Full-frame goal search (595 dev images) | 761.4 ms mean (8-ep INT8) | 33.1 ms med / 45.6 ms p95 | 23.0x faster |
-| Full-frame balloon search (595 dev images) | 609-761 ms range | 48.2 ms med / 60.5 ms p95 | >12x faster |
+| Single 64x64 CNN crop latency (Context-16K FP32) | 63.82 ms mean (85.77 ms INT8) | 1.62 ms med (1 thread, ARM64) | ~39x faster (~53x vs INT8) |
+| Full-frame goal search (595 dev images) | 761.4 ms mean (8-ep INT8) | 33.1 ms med / 45.6 ms p95 | ~23x faster (mean vs med) |
+| Full-frame balloon search (595 dev images) | 609-761 ms mean range | 48.2 ms med / 60.5 ms p95 | >12x faster |
 | Live vision loop rate | 1.31 FPS stateless / 2.85 FPS live | 20.02 FPS median (600 s soak) | 7.0x live / 15.3x stateless |
 | Worst-case camera frame gap | ~650 ms (blocking search) | 68.7 ms (600 s live soak) | 9.5x smoother |
 | Background neural search refresh | 382-761 ms blocking | 68.4 ms med / 99.9 ms max (14.4/s) | ~10x fresher |
-| Yellow goal localization F1 (595 dev images) | 7.78% RGB blobs / 46.48% first CNN | 89.71% (254/256 target frames = 99.2%) | +43.2 pts over first CNN |
+| Yellow goal localization F1 (595 dev images) | 7.78% RGB blobs / 46.48% first CNN | 89.71% (254/256 target frames, Oct 6 ARMv6 replay; 595/595 identical on Zero 2 W) | +43.2 pts over first CNN |
 | Six-class full-frame goal F1 (595 dev images) | 51.57% (Tiny-6K 25-ep) | 63.23% (Context-16K distilled) | +11.7 pts |
 | Balloon full-frame precision (no retrain) | 42.6% (663 FP, 81.8% recall) | 77.8% (151 FP, 81.8% recall) | -77.2% false positives |
 | Simulated yaw settling (+8/-8 deg, 3D ESC) | 6.30-7.02 deg overshoot, 15.9-16.7 s dwell | 0.00 deg overshoot, 2.95-3.07 s dwell (BNO055) | 5.2-5.7x faster, 0 overshoot |
@@ -284,4 +284,4 @@ Keeping failed branches documented saved us from shipping regressions:
 - [[Mechanical Split-Deck CAD|Mechanical-SplitDeck-CAD]] for mass ledger, tolerances and slicer checks.
 - [[Bench Testing and Verification|Bench-Testing-and-Verification]] for running every test suite and hardware check.
 - [Hugging Face Models (`CaswellRyder/d-shift-models`)](https://huggingface.co/CaswellRyder/d-shift-models) for `v1.0.0`/`v1.1.0` weights, MobileNetV4 teachers, and ARMv6/ARM64 TFLite C runtimes.
-- [Hugging Face Dataset (`CaswellRyder/d-shift-dtr-vision`)](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision) for the leak-free grouped CC BY 4.0 DTR dataset (`5,492` images, `11,423` boxes).
+- [Hugging Face Dataset (`CaswellRyder/d-shift-dtr-vision`)](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision) for the deduplicated, filename/time-block grouped CC BY 4.0 DTR dataset (`5,492` images, `11,423` boxes; recording-session independence unverified).

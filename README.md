@@ -31,11 +31,11 @@ committed model reports, or reproducible closed-loop simulations.
 
 | Metric | Start of semester (Oct 5, Pi Zero W) | Final build (Dec 6, Pi Zero 2 W) | Gain |
 | --- | ---: | ---: | ---: |
-| Single 64x64 crop CNN (Context-16K FP32) | 63.82 ms (85.77 ms INT8) | 1.62 ms (1 thread, ARM64) | **39.4x faster** |
-| Full-frame goal search (595 dev images) | 761.4 ms mean | 33.1 ms med / 45.6 ms p95 | **23.0x faster** |
-| Live vision loop rate | 1.31 FPS stateless / 2.85 FPS live | 20.02 FPS (14.4 searches/s) | **7.0x live** |
+| Single 64x64 crop CNN (Context-16K FP32) | 63.82 ms mean (85.77 ms INT8) | 1.62 ms med (1 thread, ARM64) | **~39x faster** |
+| Full-frame goal search (595 dev images) | 761.4 ms mean | 33.1 ms med / 45.6 ms p95 | **~23x faster (mean vs med)** |
+| Live vision loop rate | 1.31 FPS stateless / 2.85 FPS live | 20.02 FPS med (14.4 searches/s) | **7.0x live** |
 | Worst-case camera frame gap | ~650 ms (blocking search) | 68.7 ms (10-min live soak) | **9.5x smoother** |
-| Yellow goal localization F1 (595 dev images) | 7.78% RGB blobs / 46.48% first CNN | 89.71% (254/256 target frames) | **+43.2 pts** |
+| Yellow goal localization F1 (595 dev images) | 7.78% RGB blobs / 46.48% first CNN | 89.71% (254/256 target frames, Oct 6 ARMv6 replay; 595/595 identical on Zero 2 W) | **+43.2 pts** |
 | Balloon false positives (no retraining) | 663 FP (42.6% P / 81.8% R) | 151 FP (77.8% P / 81.8% R) | **-77.2% FP** |
 | Simulated yaw settling (+8/-8 deg, 3D ESC) | 6.3-7.0 deg overshoot, ~16 s dwell | 0.0 deg overshoot, ~3.0 s dwell (BNO055) | **5.2x faster** |
 | Physical Pi-to-XIAO I2C soak (5 min, 20 Hz) | No controller link | 301/301 polls, 6,000 E1 acks, 0 errors | **Verified** |
@@ -48,8 +48,9 @@ committed model reports, or reproducible closed-loop simulations.
    it into 64x64 crop CNNs. `models/v1.0.0/` stays byte-unchanged from tag `v1.0.0`,
    while `models/v1.1.0/` ships the exact December Pi Zero 2 W flight pair (Context-16K
    FP32 balloon `99.59%` crop acc with red/blue drone hard negatives + unchanged
-   `v1.0.0` Context-16K FP32 goal `98.31%`). Full teachers, runtimes, and the leak-free
-   grouped dataset are hosted on Hugging Face
+   `v1.0.0` Context-16K FP32 goal `98.31%`). Full teachers, runtimes, and the
+   deduplicated, filename/time-block grouped dataset (recording-session independence
+   unverified) are hosted on Hugging Face
    ([models](https://huggingface.co/CaswellRyder/d-shift-models),
    [dataset](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision)).
    Balloon component filtering and duplicate suppression cut false positives 77%
@@ -109,7 +110,7 @@ the [GitHub Wiki](https://github.com/CaswellRyder/d-shift/wiki) (source in
 ## Quick start
 
 Use Python 3.11 and uv. From the repository root, install the locked desktop
-environment and verify the shipped v1.0.0 models:
+environment and verify both committed model releases (`v1.0.0` and `v1.1.0`):
 
 ```sh
 uv sync --locked --extra dev
