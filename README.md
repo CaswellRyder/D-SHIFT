@@ -1,4 +1,4 @@
-# D-SHIFT
+# D-SHIFT (Distilled spatial-context hybrid-vision and freshness-aware tracking)
 
 [![Checks](https://github.com/CaswellRyder/d-shift/actions/workflows/ci.yml/badge.svg)](https://github.com/CaswellRyder/d-shift/actions/workflows/ci.yml)
 [![Hugging Face Models](https://img.shields.io/badge/%F0%9F%A4%97%20Models-CaswellRyder%2Fd--shift--models-blue)](https://huggingface.co/CaswellRyder/d-shift-models)
