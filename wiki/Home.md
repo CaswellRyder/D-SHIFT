@@ -1,0 +1,91 @@
+# D-SHIFT
+
+D-SHIFT is the autonomous blimp software and hardware stack our team built for the
+ENGR-E399 capstone at Indiana University, flown in the Defend the Republic (DTR)
+indoor blimp game. The vehicle finds a green or purple game balloon, pulls it into a
+front funnel with a suction fan, carries it to the nearest goal of the team's
+assigned color (yellow or orange), blows it through, and then goes back to hunting.
+
+The repository holds every layer of that system: the onboard vision on a Raspberry Pi
+Zero 2 W, the flight firmware on a Seeed XIAO ESP32-S3, the authenticated Wi-Fi link
+and laptop console written in Go, and the 3D-printed mounting kit that holds the
+electronics under the envelope.
+
+This wiki documents the final state of the code. Every pin number, timing constant
+and protocol byte quoted here was checked against the source files listed on each
+page. When the wiki and the source disagree, the source is correct.
+
+## Final system snapshot
+
+| Subsystem | What we used | Source |
+| --- | --- | --- |
+| Vision computer | Raspberry Pi Zero 2 W, 64-bit Raspberry Pi OS (`arm64`), native TensorFlow Lite C library | `src/dtr/`, `scripts/pi_flight_lab.py` |
+| Camera | 120 degree diagonal fisheye CSI camera, 1296x972 binned sensor mode, downscaled to 320x240 at 20 FPS, mounted upside down (180 degree rotation) | `scripts/pi_flight_lab.py`, `configs/camera_mount*.json` |
+| Detection | OpenCV HSV region proposals, then MobileNetV4-distilled TFLite crop classifiers (balloon INT8, 10,640 bytes; goal float, 68,064 bytes) | `models/v1.0.0/` |
+| Flight controller | Seeed XIAO ESP32-S3, Arduino-ESP32 3.3.12, I2C slave at `0x42` | `firmware/dtr_esp32_flight_driver/` |
+| Pi to ESP32 link | I2C v2: 24-byte `E1`/`E2`/`E3` frames, CRC-8 (poly `0x07`), 100 kHz | `dtr_flight_protocol.h`, `network/pibridge/motor_wire.go` |
+| IMU | Adafruit BNO055 over UART (`D6`/`D7`, 115200 8N1, `PS1` tied to 3V), IMUPLUS mode, gyro yaw damping | `dtr_bno055.h` |
+| Propulsion | 4 fans on the centerline: lift, tail yaw, mid-aft forward, front capture. 3D (bidirectional) ESCs at 50 Hz, `1500 us` neutral, `+/-150 us` cap | `dtr_actuator_hal.h`, `dtr_config.h` |
+| Optional range sensor | Elegoo HC-SR04 on the Pi (`GPIO23` trigger, `GPIO24` echo through a 1 k / 2 k divider) | `src/dtr/ultrasonic.py` |
+| Ground link | Go `pi-link` (Pi) and `laptop-link` (Mac), UDP protocol v5 on port `47110`, HMAC-SHA256 | `network/` |
+| Operator console | Browser console at `http://127.0.0.1:8782` with a live 3D target map and mission timeline | `network/laptop/web/` |
+| Mechanical | Screwless Split-Deck under-deck mounting kit, generated in CadQuery, sliced in PrusaSlicer 2.9.7 | `mechanical/splitdeck-mount/` |
+| License | Apache-2.0 | `LICENSE` |
+
+```mermaid
+flowchart LR
+    CAM[Pi camera] --> PI[Pi Zero 2 W<br/>vision + mission]
+    PI -- I2C v2 --> ESP[XIAO ESP32-S3<br/>mode arbiter + guidance]
+    IMU[BNO055] -- UART --> ESP
+    ESP -- 50 Hz PWM --> ESC[4x 3D ESCs]
+    PI <-- UDP v5 --> LAP[Laptop console]
+```
+
+## Pages
+
+| Page | Covers |
+| --- | --- |
+| [[System Architecture|System-Architecture]] | End-to-end data flow, timing budget, failure and safety boundaries |
+| [[Hardware and Wiring|Hardware-and-Wiring]] | Pinouts for the Pi and XIAO, BNO055 and HC-SR04 wiring, power, ESC limits |
+| [[Vision and Models|Vision-and-Models]] | Proposals, classifiers, tracker, search worker, frozen v1.0.0 models, lens geometry |
+| [[Autonomous Flight Control|Autonomous-Flight-Control]] | Mission loop, mode arbiter, search pattern, capture, scoring, I2C v2 wire format |
+| [[Ground Station and 3D Console|Ground-Station-and-3D-Console]] | UDP v5 protocol, operator console, 3D map, safety controls, raw captures |
+| [[Mechanical Split-Deck CAD|Mechanical-SplitDeck-CAD]] | Screwless mounting kit, sonar options, CAD checks, print settings |
+| [[Bench Testing and Verification|Bench-Testing-and-Verification]] | Every test suite and how to run it, simulators, bench checks |
+| [[Deployment and Operations|Deployment-and-Operations]] | Pi setup, systemd services, flashing the XIAO, laptop kit, flight checklists |
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `src/dtr/` | Python perception, tracking, mission logic, geometry and telemetry |
+| `scripts/` | Pi launchers, calibration, packaging, simulators and verification tools |
+| `firmware/dtr_esp32_flight_driver/` | Current ESP32-S3 flight firmware and its host test suite |
+| `network/` | Go ground link (`protocol`, `pibridge`, `laptop`, `cmd`) and systemd service examples |
+| `mechanical/splitdeck-mount/` | CadQuery source, STL/3MF outputs and check reports for the mounting kit |
+| `models/v1.0.0/` | Frozen classifier release with checksums and provenance |
+| `configs/` | Detection profiles, camera mounts, target sizes and dataset boundaries |
+| `lab_kit/` | Portable laptop tools for the flight lab |
+
+Older sketches in `firmware/` (`esp32_manual_motors`, `esp32_command_contract`,
+`esp32_link_reference`) are earlier protocol versions and do not talk to the current
+`pi-link` bridge.
+
+## Publishing this wiki
+
+GitHub stores a wiki as its own Git repository. The `wiki/` folder in the main repo is
+the source; publish it by copying the pages into the wiki repo and pushing. Create the
+first wiki page once through the GitHub web interface so the wiki repo exists, then:
+
+```sh
+git clone https://github.com/CaswellRyder/d-shift.wiki.git /tmp/d-shift-wiki
+cp wiki/*.md /tmp/d-shift-wiki/
+cd /tmp/d-shift-wiki
+git add .
+git commit -m "Update wiki from main repository"
+git push origin HEAD
+```
+
+Page file names become page titles (`System-Architecture.md` shows as "System
+Architecture"). `_Sidebar.md` and `_Footer.md` are rendered on every page. Keep file
+names unchanged so the double-bracket page links keep working.
