@@ -38,22 +38,31 @@ committed model reports, or reproducible closed-loop simulations.
 
 ### How we got there
 
-1. **Offboard teacher, tiny onboard students:** Ported MobileNetV4-Conv-Small natively
-   to Keras (93 layers, `6.87e-5` parity) and distilled it into 64x64 crop CNNs
-   (`6.1K` balloon / `16.2K` Context goal). Balloon component filtering and duplicate
-   suppression cut false positives 77% without retraining.
-2. **Measure before assuming:** On scalar ARMv6, FP32 beat INT8 (`40.3` vs `54.7 ms`).
+1. **Offboard teacher, frozen tiny onboard students:** Ported MobileNetV4-Conv-Small
+   natively to Keras (93 layers, `6.87e-5` parity) and distilled it into 64x64 crop
+   CNNs (`6.1K` balloon / `16.2K` Context goal) frozen at tag `v1.0.0` (30/30 files
+   byte-unchanged in Git). Balloon component filtering and duplicate suppression cut
+   false positives 77% without retraining.
+2. **Sparse-frame & multi-resolution vision (35,000x pixel ladder):** Instead of
+   running heavy full-frame detection every frame, the pipeline matches spatial and
+   temporal resolution to each task: hardware **2x2 binned `1296x972`** @ 20 FPS
+   (preserving full 120 deg FOV without starving the CPU), ISP downscale to `320x240`,
+   a **~1.5 ms adaptive local ROI tracker** (`2.5x` target window, expanding on misses)
+   every frame, and a **sparse zero-copy `SharedMemory` child worker** (`nice` process,
+   latest frame only, max 4 ranked `64x64` crops) that fuses late detections back into
+   a 40-frame history ring buffer via `Track.box_at(t_capture)`. Earlier stepping
+   stones (`TemporalVision` half-res tracking, paired-resolution `observe_detail` crops,
+   and stride-2 sparse `recovery` frames) led directly to this dual-rate design.
+3. **Measure before assuming:** On scalar ARMv6, FP32 beat INT8 (`40.3` vs `54.7 ms`).
    Cross-compiling TensorFlow Lite `v2.20.0` from source (`-O3` ARMv6, later `arm64`)
    cut Context-16K crop latency from `63.82 ms` -> `23.64 ms` -> `1.62 ms`, where 1
    thread beat 2-4 threads by ~35%.
-3. **Take search off the frame path:** Moving OpenCV proposals + TFLite into a
-   low-priority child process (`search_worker.py`) paired with a ~1.5 ms per-frame
-   tracker and time-aligned merges locked the live camera loop at **20.0 FPS** and cut
-   worst frame gaps from ~650 ms to 68.7 ms.
 4. **Hardware endurance and closed-loop control:** Verified a 10-minute Zero 2 W live
    soak (`20.02 FPS`, 8,654 searches, 53.7 C peak, 0 throttle, 0 errors), a 5-minute
    physical I2C soak (6,000 `E1` acks, 0 bus errors), 4-fan 3D ESC mixing with BNO055
    UART gyro damping, and a screwless CadQuery Split-Deck kit.
+
+![Sparse-frame and multi-resolution vision pipeline](docs/images/sparse-multires-pipeline.png)
 
 ![Onboard inference and search latency progression](docs/images/semester-inference-latency.png)
 

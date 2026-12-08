@@ -124,28 +124,56 @@ detector, Context-16K + rebuilt ARMv6 delivered **3.31 FPS** vs the pixel detect
 **2.59 FPS** (at each method's native camera configuration) while lifting static
 320x240 yellow F1 from **18.24%** to **89.71%**.
 
-### 4. Oct 12 to Oct 15: Reaching 20 FPS on a single-core Pi Zero W
+### 4. Oct 12 to Oct 15: Sparse frames, varying resolution, and breaking 20 FPS on a single-core Pi Zero W
 
-Even at 23.6 ms/crop, running a full search inline blocked the camera loop for
-~340-650 ms every time a scan fired. The architectural breakthrough came from changing
-the schedule rather than shrinking the model again:
+Even at 23.6 ms/crop, running full-frame search inline blocked the camera loop for
+~340-650 ms every time a scan fired. Rather than shrinking or replacing the frozen
+`v1.0.0` goal weights, we engineered a **sparse-frame and multi-resolution pipeline**
+that matches spatial and temporal resolution to each subtask (a 35,000x pixel ladder
+from `5.04M px` full sensor down to `144 px` change signatures):
 
-> We did not make the search faster. We took it off the frame path.
+> We did not make the search faster. We took it off the frame path and only spent
+> pixels where they mattered.
 
-1. **Camera mode study:** full sensor topped out at 15 FPS and 640x480 cropped the
-   field of view. Switching to **2x2 binned 1296x972 locked at 20 FPS** preserved the
-   full fisheye FOV without starving the single CPU core (running the camera at 40 FPS
-   nearly doubled search time from 340 ms to 630 ms).
-2. **~1.5 ms per-frame tracker:** `ColorTracker` predicts each track's next position
-   and checks HSV color in a local 48 px window every frame.
-3. **`nice 19` child process (`search_worker.py`):** moving proposals + TFLite into a
-   separate low-priority process avoided Python's GIL and let the Linux scheduler always
-   preempt search whenever a fresh camera frame arrived. Slicing search manually across
-   frames only reached 9-11 FPS; a `nice 19` process hit **20.0 FPS** with worst frame
-   gaps dropping from **~650 ms -> 72-103 ms**.
-4. **Time-aligned late merges:** when a search result returns 0.2-0.8 s later,
-   `merge()` matches it against where each track was at that frame's capture timestamp
-   (`Track.box_at`) and attaches `age_ms` so capture/enter gates reject stale sightings.
+Before settling on the final async architecture, we tested each sparse-frame and
+multi-resolution stepping stone directly on the live Pi Zero W:
+
+| Strategy (live Pi camera) | Resolution / schedule | Search time | Live FPS | Worst gap |
+| --- | --- | ---: | ---: | ---: |
+| Full MSER every frame (Oct 12) | `2592x1944 -> 320x240`, every frame | 171-175 ms | 3.30 FPS | ~380 ms |
+| Sparse `recovery` (Oct 12) | Full search 1 frame in 3 (~35%), stride-2 `pixel2` between | 75-77 ms | 4.92-5.10 FPS | ~350 ms |
+| Pure stride-2 `pixel2` (Oct 12) | Subsampled `rgb[::2, ::2]` (`160x120` effective) | 27.4 ms | 6.65 FPS | ~340 ms |
+| Blocking 1-in-5 / 1-in-10 (Oct 12) | `1296x972` binned; track between blocking scans | ~340 ms | 8.6 / 12.9 FPS | 450-600 ms |
+| Slicing search across frames (Oct 12) | Cooperative `yield` slices on main loop | ~340 ms | 9-11 FPS | n/a |
+| **Async `nice 19` child + adaptive ROI (Oct 15, Zero W)** | **`1296x972` 2x2 binned @ 20 FPS + `~48x48` ROI + sparse `320x240` worker** | **210-770 ms async** | **20.0 FPS** | **72-103 ms** |
+| **Async ARM64 child + adaptive ROI (Dec 6, Zero 2 W)** | **Same architecture, 1-thread ARM64 TFLite (600 s soak)** | **68.4 ms med (14.4/s)** | **20.02 FPS** | **68.7 ms** |
+
+Four mechanisms make the final dual-rate design work reliably:
+
+1. **Hardware 2x2 sensor binning (`1296x972 @ 20 FPS`):** Full `2592x1944` capped at
+   15 FPS, `640x480` cropped the fisheye FOV, and running binned capture at 40 FPS
+   starved the single core (pushing search from 340 ms to 630 ms). Locking 2x2 binned
+   capture at **20 FPS** preserved the full 120 deg FOV. We also built opt-in
+   paired-resolution crop extraction (`src/dtr/detail_vision.py`, searching `320x240`
+   while cropping from `640x480` source pixels) and probed hardware `ScalerCrop` zoom
+   latency (`pi_fps_bench.py`).
+2. **Dense per-frame adaptive ROI window (`~1.5 ms/frame`):** Instead of scanning all
+   76,800 pixels every frame, `ColorTracker` (`src/dtr/flight.py`) predicts each
+   track's motion and thresholds HSV only inside a `2.5x` target window (`min 24 px`),
+   widening by `1 + 0.5*misses` during brief dropouts while rejecting `>1.6x` single-frame
+   size jumps onto background clutter.
+3. **Sparse zero-copy background worker (`search_worker.py`):** Full-frame proposals +
+   top-4 ranked `64x64` TFLite crops run in a `nice` child process over `SharedMemory`
+   (`240x320x3`), dropping intermediate frames whenever busy (zero queue lag) and
+   searching only the active mission phase. Linux always preempts the child for the
+   20 Hz tracker, avoiding Python's GIL and isolating crashes.
+4. **History-aligned late fusion (`Track.box_at`):** Each track retains a 40-frame
+   `(timestamp, box)` ring buffer. When a sparse search finishes 68-770 ms later,
+   `merge()` matches detections against where each track was at `frame_time` (requiring
+   IoU `>= 0.3` and size ratio `<= 1.5x`), never lets older results overwrite newer
+   ones, and tags every message with `age_ms` (`FAN_ON` and `ENTER` require `< 800 ms`).
+
+![Sparse-frame and multi-resolution vision pipeline](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/sparse-multires-pipeline.png)
 
 ![Vision loop throughput and frame-gap evolution from Oct to Dec 2026](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/semester-throughput-evolution.png)
 
