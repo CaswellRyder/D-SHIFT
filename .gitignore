@@ -124,6 +124,8 @@ lab_kit/Laptop/.runtime.json.tmp
 *.pth
 *.ckpt
 *.so
-# The reviewed, frozen v1 students are intentional public artifacts.
+# The reviewed, frozen v1.0.0 and flight-deployed v1.1.0 students are intentional public artifacts.
 !/models/v1.0.0/**/*.tflite
 !/models/v1.0.0/**/*.keras
+!/models/v1.1.0/**/*.tflite
+!/models/v1.1.0/**/*.keras
