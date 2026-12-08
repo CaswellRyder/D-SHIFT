@@ -6,13 +6,12 @@ setup:
 doctor:
 	uv run --locked dtr doctor
 
-# These local targets require the ignored tests/ directory.
 test:
 	uv run --locked --extra dev ruff check .
 	uv run --locked --extra dev pytest -q
 
 test-web-policy:
-	node --test tests/frame-policy.test.cjs tests/goal-view.test.cjs
+	node --test tests/frame-policy.test.cjs tests/goal-view.test.cjs network/laptop/web/*.test.mjs
 
 smoke:
 	uv run --locked python scripts/verify_current_models.py --smoke

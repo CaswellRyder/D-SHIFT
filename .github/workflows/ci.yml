@@ -28,10 +28,12 @@ jobs:
         with:
           version: '0.12.3'
           enable-cache: true
-      - name: Install frozen desktop environment
+      - name: Install locked dependencies
         run: uv sync --locked --extra dev
       - name: Lint
         run: uv run --locked --extra dev ruff check .
+      - name: Python tests
+        run: uv run --locked --extra dev pytest -q
       - name: Verify frozen v1 artifact bytes in current tree
         run: python3 scripts/verify_current_models.py
       - name: Generated model probes with current runtime
@@ -62,14 +64,13 @@ jobs:
       - name: Dashboard control regressions
         run: node --test network/laptop/web/*.test.mjs
       - name: Firmware state and contract regressions
-        run: scripts/test_manual_motors.sh
-      - name: Pi Zero W build
+        run: scripts/test_flight_driver.sh
+      - name: Pi Zero 2 W build
         working-directory: network
         env:
           CGO_ENABLED: '0'
           GOOS: linux
-          GOARCH: arm
-          GOARM: '6'
+          GOARCH: arm64
         run: go build -o "$RUNNER_TEMP/pi-link" ./cmd/pi-link
   esp32-build:
     runs-on: ubuntu-latest
@@ -81,8 +82,14 @@ jobs:
       - uses: arduino/setup-arduino-cli@81d310742121c928ea9c8bbd407b4217b432ae02 # v2.0.0
         with:
           version: '1.5.1'
-      - name: Compile XIAO ESP32-S3 motor firmware
+      - name: Install Arduino-ESP32 core
         run: |
           arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core install esp32:esp32@3.3.12 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3 firmware/esp32_manual_motors
+      - name: Compile XIAO ESP32-S3 flight firmware
+        run: arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3 firmware/dtr_esp32_flight_driver
+      - name: Compile XIAO ESP32-S3 dry-run firmware
+        run: >-
+          arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3
+          --build-property 'compiler.cpp.extra_flags=-DDTR_BENCH_DRY_RUN=1'
+          firmware/dtr_esp32_flight_driver

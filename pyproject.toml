@@ -29,8 +29,19 @@ where = ["src"]
 dtr = ["static/*.html", "static/*.css", "static/*.js"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "scripts/test_ultrasonic_capture.py", "scripts/test_sim_blimp_plant.py"]
+norecursedirs = ["experiments", "archive", "legacy", "underdeck-mount", "output", "artifacts", "research"]
 pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100
+extend-exclude = [
+  "scripts/experiments",
+  "tests/experiments",
+  "firmware/legacy",
+  "mechanical/underdeck-mount",
+  "docs/archive",
+  "artifacts",
+  "research",
+  "output",
+]

@@ -1,9 +1,0 @@
-{
-  "queue_sha256": "e5f964224d49ba610b88f99e6579c081b757a0b44d59136fbfce7f3ac65dd992",
-  "admit": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51],
-  "exclude": [],
-  "training_approved": true,
-  "deployment_approved": false,
-  "review": "AI review of both crop sheets (52 proposals) and all 16 training frames with approved-anchor boxes. Whole, partial, fragmented and multi-balloon crops are consistent with the continuous best-IoU targets against reviewed visible balloon boxes. Exact reviewed background crop 16 contains a room edge, not a balloon. No new class labels or complete-frame annotation claim. Not human-certified.",
-  "scope": "Training-only quality regression; incomplete public annotations, correlated views, not independent qualification"
-}

@@ -38,11 +38,11 @@ try:
     from pi_red_blue_bench import health, verify_bundle
     from research_pixel_proposals import CvPixelMasks, process_frame as pixel_frame
 except ModuleNotFoundError:
-    from scripts.pi_balloon_live_bench import capture_rgb, frame_timing, validate_camera_config
-    from scripts.pi_balloon_schedule_bench import scheduled_frame
-    from scripts.pi_balloon_search_bench import check_predictions, process_frame
-    from scripts.pi_red_blue_bench import health, verify_bundle
-    from scripts.research_pixel_proposals import CvPixelMasks, process_frame as pixel_frame
+    from scripts.experiments.pi_balloon_live_bench import capture_rgb, frame_timing, validate_camera_config
+    from scripts.experiments.pi_balloon_schedule_bench import scheduled_frame
+    from scripts.experiments.pi_balloon_search_bench import check_predictions, process_frame
+    from scripts.experiments.pi_red_blue_bench import health, verify_bundle
+    from scripts.experiments.research_pixel_proposals import CvPixelMasks, process_frame as pixel_frame
 
 PAGE = Path(__file__).with_name("pi_balloon_web.html")
 LOOPBACK_HOST = re.compile(r"(localhost|127\.0\.0\.1):\d{1,5}")

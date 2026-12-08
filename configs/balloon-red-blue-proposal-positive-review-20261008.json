@@ -1,8 +1,0 @@
-{
-  "queue_sha256": "a198fa07942b270e97ff5a2aa04493abd89e293a8329b1563dbce4c44c9ea915",
-  "admit": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29],
-  "exclude": [],
-  "review": "AI visual review of all 30 proposal crops on contact sheet 2026-10-08. All contain the assigned balloon as the primary target. Labels inherit the previously reviewed source annotation, not classifier predictions. Not human-certified.",
-  "caveats": "Includes truncated, oblique, printed, specular and multiballoon-context views. Additional views of existing training photos only; not new independent scenes. Red/pink boundary labels preserve the original reviewed taxonomy.",
-  "deployment_approved": false
-}

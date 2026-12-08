@@ -1,6 +1,7 @@
 .venv/
 .detector-venv/
 __pycache__/
+**/__pycache__/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
@@ -11,6 +12,7 @@ runs/
 .env
 .env.*
 build/
+firmware/**/build/
 dist/
 *.before-viewer
 /output
@@ -52,8 +54,9 @@ sessions/
 coverage.xml
 htmlcov/
 
-# Local tests and AI assistant configuration, sessions and scratch state.
-tests/
+# Local AI assistant configuration, sessions and scratch state.
+AGENTS.md
+CLAUDE.md
 /scratch/
 /tmp/
 .claude/
@@ -78,6 +81,15 @@ tests/
 .github/agents/
 .github/prompts/
 .github/instructions/
+
+# Retired semester experiments, legacy sketches, superseded CAD, and dated logs (kept locally only).
+/scripts/experiments/
+/configs/experiments/
+/tests/experiments/
+/firmware/legacy/
+/mechanical/underdeck-mount/
+/docs/archive/
+/research/
 
 # Generated portable lab bundles, local connection state and captured frames.
 lab_kit/Pi Bundle/
@@ -115,14 +127,3 @@ lab_kit/Laptop/.runtime.json.tmp
 # The reviewed, frozen v1 students are intentional public artifacts.
 !/models/v1.0.0/**/*.tflite
 !/models/v1.0.0/**/*.keras
-
-# Local guides, rendered reports and research inputs.
-/docs/
-/research/
-
-# Keep Markdown, including CLAUDE.md and AGENTS.md, local; publish only the root README.
-*.[mM][dD]
-*.[mM][aA][rR][kK][dD][oO][wW][nN]
-*.[mM][dD][oO][wW][nN]
-*.[mM][kK][dD]
-!/README.md

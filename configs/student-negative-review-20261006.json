@@ -1,8 +1,0 @@
-{
-  "queue_sha256": "c736b076469374baf346b76ad34b829351511fc42d3f2ca5236295d6ae62722c",
-  "reviewer": "AI visual inspection of all four 24-crop contact sheets; not a human audit",
-  "policy": "Admit only listed apparent non-goal crops. Exclude all unlisted uncertain crops and visible goals. Zero annotation overlap alone does not establish background.",
-  "visible_goal_examples_excluded": [0, 1, 4],
-  "admit": [7,8,10,11,12,14,17,18,19,21,23,26,28,31,32,33,34,35,38,39,41,42,46,47,49,50,52,53,54,57,58,59,60,62,64,65,66,67,70,71,75,76,79,80,81,82,84,86,90,95],
-  "limitation": "Many frames depict similar views. These are not 50 independent environments. Original labels and held-out data remain unchanged."
-}
