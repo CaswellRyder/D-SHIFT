@@ -1,45 +1,95 @@
 # D-SHIFT
 
-D-SHIFT is the ENGR-E399 capstone blimp for Defend the Republic, an indoor
-competition in which autonomous blimps collect balloons and release them into
-scoring hoops. A Raspberry Pi Zero 2 W running 64-bit Linux (`arm64`) handles
-camera perception and mission state. A Seeed XIAO ESP32-S3 drives the four
-bidirectional ESCs for lift, yaw, forward thrust and capture. Its BNO055
-provides yaw-rate feedback over UART.
-
-After the operator arms the controller and selects Autonomous, the mission
-handles launch, search, balloon approach and capture, then goal approach and
-release. The Go ground station uses authenticated UDP to exchange telemetry and
-operator commands with the Pi. Its browser console shows a 3D spatial target
-map. The screwless Split-Deck mount was designed in CadQuery and includes
-printable carriers for the camera and electronics.
+Autonomous indoor blimp stack built for the ENGR-E399 capstone (*Defend the
+Republic*) at Indiana University. A Raspberry Pi Zero 2 W (`arm64`) runs real-time
+balloon and scoring-hoop perception, target geometry and mission state; a Seeed XIAO
+ESP32-S3 drives four bidirectional ESCs with BNO055 UART yaw-rate damping; a Go
+ground station relays authenticated UDP telemetry to a browser console with a live 3D
+target map; and a screwless CadQuery Split-Deck kit mounts every board and sensor
+under the envelope.
 
 ![Split-Deck CAD mounting kit](mechanical/splitdeck-mount/mount-overview.png)
 
-## Performance progression (Sep-Dec 2026)
+```mermaid
+flowchart LR
+    CAM[120 deg CSI Camera<br/>20 FPS binned] --> PI[Pi Zero 2 W · arm64<br/>OpenCV + TFLite + Mission]
+    PI -- I2C v2 · 20 Hz CRC-8 --> ESP[XIAO ESP32-S3<br/>Arbiter + 4-Fan Mixer]
+    IMU[BNO055 IMU] -- UART 115200 --> ESP
+    ESP -- 50 Hz PWM --> ESC[4x 3D Bidirectional ESCs]
+    PI <-- UDP v5 · HMAC-SHA256 --> LAP[Go Ground Station<br/>3D Browser Console]
+```
 
-| Metric | Early semester (Oct 5, Pi Zero W) | Final build (Dec 6, Pi Zero 2 W) | Gain |
+## Semester performance progression (Sep-Dec 2026)
+
+Every figure below comes from hardware measurements on the actual Pi and XIAO boards,
+committed model reports, or reproducible closed-loop simulations.
+
+| Metric | Start of semester (Oct 5, Pi Zero W) | Final build (Dec 6, Pi Zero 2 W) | Gain |
 | --- | ---: | ---: | ---: |
-| Single 64x64 crop CNN (Context-16K FP32) | 63.82 ms (85.77 ms INT8) | 1.62 ms (1 thread, ARM64) | 39.4x faster |
-| Full-frame goal search (595 dev images) | 761.4 ms mean | 33.1 ms med / 45.6 ms p95 | 23.0x faster |
-| Live camera loop rate | 1.31 FPS stateless / 2.85 FPS live | 20.02 FPS (14.4 searches/s) | 7.0x live |
-| Worst-case camera frame gap | ~650 ms (blocking search) | 68.7 ms (10-min live soak) | 9.5x smoother |
-| Yellow goal localization F1 (595 dev images) | 7.78% RGB blobs / 46.48% first CNN | 89.71% (254/256 target frames) | +43.2 pts |
-| Simulated yaw settling (+8/-8 deg, 3D ESC) | 6.3-7.0 deg overshoot, ~16 s dwell | 0.0 deg overshoot, ~3.0 s dwell (BNO055) | 5.2x faster |
-| Physical Pi-to-XIAO I2C link (5 min, 20 Hz) | No link | 301/301 polls, 6,000 acks, 0 bus errors | Verified |
+| Single 64x64 crop CNN (Context-16K FP32) | 63.82 ms (85.77 ms INT8) | 1.62 ms (1 thread, ARM64) | **39.4x faster** |
+| Full-frame goal search (595 dev images) | 761.4 ms mean | 33.1 ms med / 45.6 ms p95 | **23.0x faster** |
+| Live vision loop rate | 1.31 FPS stateless / 2.85 FPS live | 20.02 FPS (14.4 searches/s) | **7.0x live** |
+| Worst-case camera frame gap | ~650 ms (blocking search) | 68.7 ms (10-min live soak) | **9.5x smoother** |
+| Yellow goal localization F1 (595 dev images) | 7.78% RGB blobs / 46.48% first CNN | 89.71% (254/256 target frames) | **+43.2 pts** |
+| Balloon false positives (no retraining) | 663 FP (42.6% P / 81.8% R) | 151 FP (77.8% P / 81.8% R) | **-77.2% FP** |
+| Simulated yaw settling (+8/-8 deg, 3D ESC) | 6.3-7.0 deg overshoot, ~16 s dwell | 0.0 deg overshoot, ~3.0 s dwell (BNO055) | **5.2x faster** |
+| Physical Pi-to-XIAO I2C soak (5 min, 20 Hz) | No controller link | 301/301 polls, 6,000 E1 acks, 0 errors | **Verified** |
+| Under-deck hardware mount | Tape / bench mockups | 0 screws, 32.66 g PETG, 0 slicer warnings | **Reproducible CAD** |
+
+### How we got there
+
+1. **Offboard teacher, tiny onboard students:** Ported MobileNetV4-Conv-Small natively
+   to Keras (93 layers, `6.87e-5` parity) and distilled it into 64x64 crop CNNs
+   (`6.1K` balloon / `16.2K` Context goal). Balloon component filtering and duplicate
+   suppression cut false positives 77% without retraining.
+2. **Measure before assuming:** On scalar ARMv6, FP32 beat INT8 (`40.3` vs `54.7 ms`).
+   Cross-compiling TensorFlow Lite `v2.20.0` from source (`-O3` ARMv6, later `arm64`)
+   cut Context-16K crop latency from `63.82 ms` -> `23.64 ms` -> `1.62 ms`, where 1
+   thread beat 2-4 threads by ~35%.
+3. **Take search off the frame path:** Moving OpenCV proposals + TFLite into a
+   low-priority child process (`search_worker.py`) paired with a ~1.5 ms per-frame
+   tracker and time-aligned merges locked the live camera loop at **20.0 FPS** and cut
+   worst frame gaps from ~650 ms to 68.7 ms.
+4. **Hardware endurance and closed-loop control:** Verified a 10-minute Zero 2 W live
+   soak (`20.02 FPS`, 8,654 searches, 53.7 C peak, 0 throttle, 0 errors), a 5-minute
+   physical I2C soak (6,000 `E1` acks, 0 bus errors), 4-fan 3D ESC mixing with BNO055
+   UART gyro damping, and a screwless CadQuery Split-Deck kit.
 
 ![Onboard inference and search latency progression](docs/images/semester-inference-latency.png)
 
 ![Vision loop throughput and frame-gap evolution](docs/images/semester-throughput-evolution.png)
 
-For the full start-to-finish engineering breakdown, distillation curves, 10-minute
-endurance soak telemetry, and rejected experiments, see
-[Semester Evolution and Performance](wiki/Semester-Evolution-and-Performance.md).
+<details>
+<summary><strong>More visuals: model accuracy & distillation curves, 10-minute Pi soak, and BNO055 yaw damping</strong></summary>
+
+![Goal accuracy progression and shipped v1.0.0 distillation learning curves](docs/images/semester-model-accuracy.png)
+
+![Final Pi Zero 2 W 10-minute live endurance soak telemetry](docs/images/zero2w-soak-telemetry.png)
+
+![Simulated yaw settling with BNO055 IMUPLUS damping vs vision-only](docs/images/bno055-yaw-damping.png)
+
+</details>
+
+## Documentation and GitHub Wiki
+
+Full engineering deep dives, wiring diagrams, protocol specs and print guides live on
+the [GitHub Wiki](https://github.com/CaswellRyder/d-shift/wiki) (source in
+[`wiki/`](wiki/Home.md)):
+
+| Wiki page | Covers |
+| --- | --- |
+| [Semester Evolution and Performance](https://github.com/CaswellRyder/d-shift/wiki/Semester-Evolution-and-Performance) | Full Sep-Dec chronology, hardware/model tables, soak telemetry, and rejected experiments |
+| [System Architecture](https://github.com/CaswellRyder/d-shift/wiki/System-Architecture) | End-to-end data flow, timing budgets, safety boundaries and failure modes |
+| [Vision and Models](https://github.com/CaswellRyder/d-shift/wiki/Vision-and-Models) | Proposals, distilled TFLite models (`v1.0.0`), tracker, search worker and lens geometry |
+| [Autonomous Flight Control](https://github.com/CaswellRyder/d-shift/wiki/Autonomous-Flight-Control) | Mission states, 4-fan 3D ESC mixing, BNO055 UART damping and I2C v2 protocol |
+| [Ground Station and 3D Console](https://github.com/CaswellRyder/d-shift/wiki/Ground-Station-and-3D-Console) | Go UDP v5 link, HMAC-SHA256 auth, browser console and live 3D spatial target map |
+| [Mechanical Split-Deck CAD](https://github.com/CaswellRyder/d-shift/wiki/Mechanical-SplitDeck-CAD) | Screwless CadQuery kit, orthographic views, mass ledger and PrusaSlicer checks |
+| [Bench Testing and Verification](https://github.com/CaswellRyder/d-shift/wiki/Bench-Testing-and-Verification) | Python, Go, JS, C++ and firmware test suites, 6-DOF simulator and hardware bench checks |
 
 ## Quick start
 
 Use Python 3.11 and uv. From the repository root, install the locked desktop
-environment and run inference on generated inputs.
+environment and verify the shipped v1.0.0 models:
 
 ```sh
 uv sync --locked --extra dev
@@ -47,17 +97,17 @@ python3 scripts/verify_current_models.py
 uv run --locked python scripts/verify_current_models.py --smoke
 ```
 
-The [model registry](models/README.md) identifies the included v1 weights and
-their supported classes. On a configured flight system, start the Pi services,
-join `DTR-Drone-Bench`, and start the paired laptop station. The operator
-console opens at <http://127.0.0.1:8782>. See the [laptop setup guide](docs/FLIGHT_LAPTOP_SETUP.md)
-and the [firmware integration guide](firmware/dtr_esp32_flight_driver/FLIGHT_INTEGRATION.txt)
-for setup, wiring and bench checks. Keep the pairing key and recordings private.
+The [model registry](models/README.md) lists the frozen v1 weights and supported
+classes. On a configured flight system, start the Pi services, join `DTR-Drone-Bench`,
+and start the paired laptop station (`http://127.0.0.1:8782`). See
+[docs/FLIGHT_LAPTOP_SETUP.md](docs/FLIGHT_LAPTOP_SETUP.md) and
+[FLIGHT_INTEGRATION.txt](firmware/dtr_esp32_flight_driver/FLIGHT_INTEGRATION.txt) for
+setup, wiring and bench checks. Keep pairing keys and flight recordings private.
 
 ## Software verification
 
-Use Go 1.25 or newer, Node.js 22, a C++ compiler and Arduino CLI with
-Arduino-ESP32 3.3.12 installed for the checks below.
+Requires Go 1.25+, Node.js 22, a C++ compiler and Arduino CLI with Arduino-ESP32
+3.3.12. All checks run without an attached airframe:
 
 ```sh
 uv run --locked --extra dev ruff check .
@@ -68,9 +118,6 @@ scripts/test_flight_driver.sh
 arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3 firmware/dtr_esp32_flight_driver
 ```
 
-The model byte and inference checks are in Quick start. The software checks run
-without an attached airframe.
-
 ## Repository layout
 
 | Path | Contents |
@@ -78,14 +125,20 @@ without an attached airframe.
 | [`src/dtr/`](src/dtr/) | Perception, tracking, target geometry and mission logic |
 | [`scripts/`](scripts/) | Pi runners, calibration, capture, simulation and packaging |
 | [`configs/`](configs/) | Camera, target and runtime configuration |
-| [`firmware/dtr_esp32_flight_driver/`](firmware/dtr_esp32_flight_driver/) | Flight driver, I2C protocol and host tests |
-| [`network/`](network/) | Go Pi bridge, laptop console and service examples |
-| [`mechanical/splitdeck-mount/`](mechanical/splitdeck-mount/) | Split-Deck CadQuery source, print files and fit guide |
-| [`models/`](models/) | Frozen weights, export metadata and provenance |
-| [`docs/`](docs/) | Software and hardware integration guides |
+| [`firmware/dtr_esp32_flight_driver/`](firmware/dtr_esp32_flight_driver/) | XIAO ESP32-S3 flight driver, BNO055 UART, I2C v2 and host tests |
+| [`network/`](network/) | Go Pi bridge, laptop ground station, 3D web console and systemd units |
+| [`mechanical/splitdeck-mount/`](mechanical/splitdeck-mount/) | Split-Deck CadQuery source, 3MF/STL print plates and fit guide |
+| [`models/`](models/) | Frozen `v1.0.0` weights, export metadata, provenance and evidence |
+| [`docs/`](docs/) | Operational guides and performance figures (`docs/images/`) |
 | [`wiki/`](wiki/Home.md) | Source for the [GitHub Wiki](https://github.com/CaswellRyder/d-shift/wiki) |
-| [`tests/`](tests/) | Software regression tests and fixtures |
+| [`tests/`](tests/) | Regression test suite and fixtures |
 | [`lab_kit/`](lab_kit/) | Portable Find_Target capture tools |
 | [`contributions/`](contributions/) | Teammate submissions and provenance |
 
-See the [file index](INDEX.md) for additional entry points.
+See [INDEX.md](INDEX.md) for additional entry points.
+
+## License
+
+Code in this repository is licensed under the [Apache License 2.0](LICENSE).
+Upstream model architectures, TensorFlow Lite build dependencies, and dataset
+attributions are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
