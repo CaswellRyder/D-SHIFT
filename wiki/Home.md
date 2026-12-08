@@ -23,7 +23,7 @@ page. When the wiki and the source disagree, the source is correct.
 | --- | --- | --- |
 | Vision computer | Raspberry Pi Zero 2 W, 64-bit Raspberry Pi OS (`arm64`), native TensorFlow Lite C library | `src/dtr/`, `scripts/pi_flight_lab.py` |
 | Camera | 120 degree diagonal fisheye CSI camera, 1296x972 binned sensor mode, downscaled to 320x240 at 20 FPS, mounted upside down (180 degree rotation) | `scripts/pi_flight_lab.py`, `configs/camera_mount*.json` |
-| Detection | OpenCV HSV region proposals, then MobileNetV4-distilled TFLite crop classifiers (balloon INT8, 10,640 bytes; goal float, 68,064 bytes) | `models/v1.0.0/` |
+| Detection | OpenCV HSV region proposals, then MobileNetV4-distilled TFLite crop classifiers (`v1.1.0` Context-16K FP32: balloon `66,000 B`, goal `68,064 B`; `v1.0.0` preserved) | `models/v1.1.0/`, [HF Models](https://huggingface.co/CaswellRyder/d-shift-models) |
 | Flight controller | Seeed XIAO ESP32-S3, Arduino-ESP32 3.3.12, I2C slave at `0x42` | `firmware/dtr_esp32_flight_driver/` |
 | Pi to ESP32 link | I2C v2: 24-byte `E1`/`E2`/`E3` frames, CRC-8 (poly `0x07`), 100 kHz | `dtr_flight_protocol.h`, `network/pibridge/motor_wire.go` |
 | IMU | Adafruit BNO055 over UART (`D6`/`D7`, 115200 8N1, `PS1` tied to 3V), IMUPLUS mode, gyro yaw damping | `dtr_bno055.h` |
@@ -79,7 +79,7 @@ chronology, hardware benchmarks, and rejected experiments.
 | `firmware/dtr_esp32_flight_driver/` | Current ESP32-S3 flight firmware and its host test suite |
 | `network/` | Go ground link (`protocol`, `pibridge`, `laptop`, `cmd`) and systemd service examples |
 | `mechanical/splitdeck-mount/` | CadQuery source, STL/3MF outputs and check reports for the mounting kit |
-| `models/v1.0.0/` | Frozen classifier release with checksums and provenance |
+| `models/` | Frozen `v1.0.0` and flight-deployed `v1.1.0` classifier releases with checksums and provenance (teachers, runtimes, and grouped dataset on [Hugging Face](https://huggingface.co/CaswellRyder/d-shift-models)) |
 | `configs/` | Detection profiles, camera mounts, target sizes and dataset boundaries |
 | `lab_kit/` | Portable laptop tools for the flight lab |
 

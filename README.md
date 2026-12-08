@@ -1,5 +1,10 @@
 # D-SHIFT
 
+[![Checks](https://github.com/CaswellRyder/d-shift/actions/workflows/ci.yml/badge.svg)](https://github.com/CaswellRyder/d-shift/actions/workflows/ci.yml)
+[![Hugging Face Models](https://img.shields.io/badge/%F0%9F%A4%97%20Models-CaswellRyder%2Fd--shift--models-blue)](https://huggingface.co/CaswellRyder/d-shift-models)
+[![Hugging Face Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-CaswellRyder%2Fd--shift--dtr--vision-yellow)](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
+
 Autonomous indoor blimp stack built for the ENGR-E399 capstone (*Defend the
 Republic*) at Indiana University. A Raspberry Pi Zero 2 W (`arm64`) runs real-time
 balloon and scoring-hoop perception, target geometry and mission state; a Seeed XIAO
@@ -38,11 +43,17 @@ committed model reports, or reproducible closed-loop simulations.
 
 ### How we got there
 
-1. **Offboard teacher, frozen tiny onboard students:** Ported MobileNetV4-Conv-Small
-   natively to Keras (93 layers, `6.87e-5` parity) and distilled it into 64x64 crop
-   CNNs (`6.1K` balloon / `16.2K` Context goal) frozen at tag `v1.0.0` (30/30 files
-   byte-unchanged in Git). Balloon component filtering and duplicate suppression cut
-   false positives 77% without retraining.
+1. **Offboard teacher, tiny onboard students (`v1.0.0` & `v1.1.0`):** Ported
+   MobileNetV4-Conv-Small natively to Keras (93 layers, `6.87e-5` parity) and distilled
+   it into 64x64 crop CNNs. `models/v1.0.0/` stays byte-unchanged from tag `v1.0.0`,
+   while `models/v1.1.0/` ships the exact December Pi Zero 2 W flight pair (Context-16K
+   FP32 balloon `99.59%` crop acc with red/blue drone hard negatives + unchanged
+   `v1.0.0` Context-16K FP32 goal `98.31%`). Full teachers, runtimes, and the leak-free
+   grouped dataset are hosted on Hugging Face
+   ([models](https://huggingface.co/CaswellRyder/d-shift-models),
+   [dataset](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision)).
+   Balloon component filtering and duplicate suppression cut false positives 77%
+   without retraining.
 2. **Sparse-frame & multi-resolution vision (35,000x pixel ladder):** Instead of
    running heavy full-frame detection every frame, the pipeline matches spatial and
    temporal resolution to each task: hardware **2x2 binned `1296x972`** @ 20 FPS
@@ -106,8 +117,12 @@ python3 scripts/verify_current_models.py
 uv run --locked python scripts/verify_current_models.py --smoke
 ```
 
-The [model registry](models/README.md) lists the frozen v1 weights and supported
-classes. On a configured flight system, start the Pi services, join `DTR-Drone-Bench`,
+The [model registry](models/README.md) lists both the `v1.1.0` flight-deployed pair
+and frozen `v1.0.0` weights (offboard teachers, cross-compiled ARMv6/ARM64 TFLite C
+runtimes, and the cleaned grouped dataset are on Hugging Face:
+[CaswellRyder/d-shift-models](https://huggingface.co/CaswellRyder/d-shift-models) and
+[CaswellRyder/d-shift-dtr-vision](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision)).
+On a configured flight system, start the Pi services, join `DTR-Drone-Bench`,
 and start the paired laptop station (`http://127.0.0.1:8782`). See
 [docs/FLIGHT_LAPTOP_SETUP.md](docs/FLIGHT_LAPTOP_SETUP.md) and
 [FLIGHT_INTEGRATION.txt](firmware/dtr_esp32_flight_driver/FLIGHT_INTEGRATION.txt) for
@@ -137,7 +152,7 @@ arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3 firmware/dtr_esp32_flight_dr
 | [`firmware/dtr_esp32_flight_driver/`](firmware/dtr_esp32_flight_driver/) | XIAO ESP32-S3 flight driver, BNO055 UART, I2C v2 and host tests |
 | [`network/`](network/) | Go Pi bridge, laptop ground station, 3D web console and systemd units |
 | [`mechanical/splitdeck-mount/`](mechanical/splitdeck-mount/) | Split-Deck CadQuery source, 3MF/STL print plates and fit guide |
-| [`models/`](models/) | Frozen `v1.0.0` weights, export metadata, provenance and evidence |
+| [`models/`](models/) | Frozen `v1.0.0` and flight-deployed `v1.1.0` weights, metadata and provenance |
 | [`docs/`](docs/) | Operational guides and performance figures (`docs/images/`) |
 | [`wiki/`](wiki/Home.md) | Source for the [GitHub Wiki](https://github.com/CaswellRyder/d-shift/wiki) |
 | [`tests/`](tests/) | Regression test suite and fixtures |

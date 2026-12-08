@@ -96,3 +96,27 @@ def test_empty_or_invalid_artifact_list_cannot_pass(model_tree, files):
     write_manifest(root, manifest)
     with pytest.raises(ValueError, match="must contain files"):
         verify(root)
+
+
+def test_verifies_additional_version_manifests_and_detects_corruption(model_tree):
+    root, _, _ = model_tree
+    v11_model = root / "models/v1.1.0/balloon/student.float.tflite"
+    v11_model.parent.mkdir(parents=True)
+    v11_model.write_bytes(b"v1.1.0 balloon fixture")
+    v11_manifest = {
+        "version": "1.1.0",
+        "deployment_approved": False,
+        "files": {
+            str(v11_model.relative_to(root)): {
+                "bytes": v11_model.stat().st_size,
+                "sha256": hashlib.sha256(v11_model.read_bytes()).hexdigest(),
+            },
+        },
+    }
+    (root / "models/v1.1.0/manifest.json").write_text(json.dumps(v11_manifest))
+    result = verify(root)
+    assert result["versions_verified"] == ["v1.0.0", "v1.1.0"]
+    assert result["files_verified"] == 2
+    v11_model.write_bytes(b"corrupted v1.1.0 bytes")
+    with pytest.raises(ValueError, match="Checksum/size mismatch"):
+        verify(root)

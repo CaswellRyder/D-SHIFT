@@ -1,0 +1,79 @@
+{
+  "version": "1.1.0",
+  "deployment_approved": false,
+  "goal_weights_identical_to_v1_0_0": true,
+  "pi_zero2w_deployed_pair": {
+    "balloon": "models/v1.1.0/balloon/student.float.tflite",
+    "goal": "models/v1.1.0/goal/student.float.tflite"
+  },
+  "files": {
+    "models/v1.1.0/balloon/epochs.csv": {
+      "bytes": 2111,
+      "sha256": "9246891f29e9bab76dff2bd5395f78e4d97fac0f62dcce011bcd1f036fafb563"
+    },
+    "models/v1.1.0/balloon/provenance.json": {
+      "bytes": 2415,
+      "sha256": "0cb1511211e883f6453a903f9e413d39f5d3a2871af376bbda79a48827b2a404"
+    },
+    "models/v1.1.0/balloon/report.json": {
+      "bytes": 4622,
+      "sha256": "d65de4418a4489c6985096e0aa128af13cd9c23ef8ad2b7c1d18e97e07ccac0d"
+    },
+    "models/v1.1.0/balloon/student.float.json": {
+      "bytes": 3448,
+      "sha256": "4057d210c91d469caff448f05218b1d1b62c361f3187957e565efeb80b1babe2"
+    },
+    "models/v1.1.0/balloon/student.float.tflite": {
+      "bytes": 66000,
+      "sha256": "3339fd682b33a5722bc70f1f7501e46019764afe820d08b049f73a37a9b2126a"
+    },
+    "models/v1.1.0/balloon/student.int8.json": {
+      "bytes": 3350,
+      "sha256": "fb9dedfa673536c45dcb2a7b022b930846c09c049dcb9810945bd3e3e1f9fe3d"
+    },
+    "models/v1.1.0/balloon/student.int8.tflite": {
+      "bytes": 21888,
+      "sha256": "19a58f29eee2b8e179e403a330d81bb9bcdb5ef3bbd9d17796ba4760cb84dd4c"
+    },
+    "models/v1.1.0/balloon/student.keras": {
+      "bytes": 234751,
+      "sha256": "0b94463b121aaebb4a7b08ae4ed44744667ca56a173b82955128a0c0ca6f82dc"
+    },
+    "models/v1.1.0/goal/epochs.csv": {
+      "bytes": 2022,
+      "sha256": "273bf7f68d02849c6504ff14b586e8c5eef63c53995727ea3c5790410fa8240a"
+    },
+    "models/v1.1.0/goal/provenance.json": {
+      "bytes": 2200,
+      "sha256": "64a23c137a2d83c7f4cf88236bea78dff82ae035a5003a348b619176cc8dd7aa"
+    },
+    "models/v1.1.0/goal/report.json": {
+      "bytes": 5842,
+      "sha256": "6ed2cae107e77bd0422d59638f12ea2e8ddbfbf171a6a840c922f8e9e5ebdc8f"
+    },
+    "models/v1.1.0/goal/student.float.json": {
+      "bytes": 3281,
+      "sha256": "6671b5943a62f964cefa56991c92eb60b15a99afcb8366e2e0556678ce8e69a1"
+    },
+    "models/v1.1.0/goal/student.float.tflite": {
+      "bytes": 68064,
+      "sha256": "147671bbff83a8d0f57ff01a0fc8836441790b7b5c919f0e1ade1bb16c75fea3"
+    },
+    "models/v1.1.0/goal/student.int8.json": {
+      "bytes": 3223,
+      "sha256": "798e9b6502ee1862edfb529fea0776bddeeaeb1dbaa1c209af3557d4f7fd1d56"
+    },
+    "models/v1.1.0/goal/student.int8.tflite": {
+      "bytes": 22512,
+      "sha256": "aeab17f8d6bd73165eae806634cc516aab56e066fbb9b3b0b53090751fef40d2"
+    },
+    "models/v1.1.0/goal/student.keras": {
+      "bytes": 240943,
+      "sha256": "b98a4cbbb3f47a8ef2676242a1fe8e5f387dc8ca2b9a9f035e458ef73f19324e"
+    },
+    "models/v1.1.0/lineage.json": {
+      "bytes": 3689,
+      "sha256": "2a0be51ebb0191e1a881bb65ccc6dd291550ff25f2647af7dd0c047b66567579"
+    }
+  }
+}

@@ -279,7 +279,9 @@ Keeping failed branches documented saved us from shipping regressions:
 
 ## Related pages
 
-- [[Vision and Models|Vision-and-Models]] for pipeline internals and `models/v1.0.0/`.
+- [[Vision and Models|Vision-and-Models]] for pipeline internals, `models/v1.0.0/`, and `models/v1.1.0/`.
 - [[Autonomous Flight Control|Autonomous-Flight-Control]] for mission states, BNO055 damping and 4-fan mixing.
 - [[Mechanical Split-Deck CAD|Mechanical-SplitDeck-CAD]] for mass ledger, tolerances and slicer checks.
 - [[Bench Testing and Verification|Bench-Testing-and-Verification]] for running every test suite and hardware check.
+- [Hugging Face Models (`CaswellRyder/d-shift-models`)](https://huggingface.co/CaswellRyder/d-shift-models) for `v1.0.0`/`v1.1.0` weights, MobileNetV4 teachers, and ARMv6/ARM64 TFLite C runtimes.
+- [Hugging Face Dataset (`CaswellRyder/d-shift-dtr-vision`)](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision) for the leak-free grouped CC BY 4.0 DTR dataset (`5,492` images, `11,423` boxes).

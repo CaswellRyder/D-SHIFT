@@ -1,0 +1,64 @@
+{
+  "version": "1.1.0",
+  "note": "Upgrades the balloon classifier from Tiny-6K INT8 (v1.0.0) to Context-16K FP32/INT8 trained with EngDes2 red/blue drone hard negatives. Goal classifier bytes are identical to v1.0.0.",
+  "edges": [
+    {
+      "stage": "runs/goal-dtr-v10-20261003",
+      "parent": "artifacts/pretrained/mobilenetv4_conv_small.keras",
+      "parent_sha256": "cfa9869e12e40d3f52d5d1954376b7a71e8acde40aaf6de8a382fdde8b213b78",
+      "artifact": "runs/goal-dtr-v10-20261003/teacher.keras",
+      "sha256": "676080eed5ed14b11a21f71e941e5b1bdb7c787d650ae7d172cf23590bc59be4",
+      "data_manifest_sha256": "60de07a96a19841802b0def65dcaf7cf540d65319a03c7ba197104ecfc978b71"
+    },
+    {
+      "stage": "runs/goal-proposals-20261005",
+      "parent": "runs/goal-dtr-v10-20261003/teacher.keras",
+      "parent_sha256": "676080eed5ed14b11a21f71e941e5b1bdb7c787d650ae7d172cf23590bc59be4",
+      "artifact": "runs/goal-proposals-20261005/teacher.keras",
+      "sha256": "ce1f95ef833351f9de15c4d5ecfdba650f5fcbea407e66c97f749660af86f076",
+      "data_manifest_sha256": "ba20dc1ceb7c5c71e08f254cf8df9fa777b5b308b507f6b3e7d7c69b089ddd82"
+    },
+    {
+      "stage": "runs/student-research-20261005/context-kd",
+      "parent": "runs/goal-proposals-20261005/teacher.keras",
+      "parent_sha256": "ce1f95ef833351f9de15c4d5ecfdba650f5fcbea407e66c97f749660af86f076",
+      "artifact": "runs/student-research-20261005/context-kd/student.keras",
+      "sha256": "b98a4cbbb3f47a8ef2676242a1fe8e5f387dc8ca2b9a9f035e458ef73f19324e",
+      "data_manifest_sha256": "ba20dc1ceb7c5c71e08f254cf8df9fa777b5b308b507f6b3e7d7c69b089ddd82"
+    },
+    {
+      "stage": "runs/balloon-dtr-v10-20261003",
+      "parent": "artifacts/pretrained/mobilenetv4_conv_small.keras",
+      "parent_sha256": "cfa9869e12e40d3f52d5d1954376b7a71e8acde40aaf6de8a382fdde8b213b78",
+      "artifact": "runs/balloon-dtr-v10-20261003/teacher.keras",
+      "sha256": "95fb0feab4455f6602c553c01f5750d1a3b610e142df7ab63b2c838394832a67",
+      "data_manifest_sha256": "8a50f7e980df008ba8c6434a3a0f04a3b7d9265b8108c2fb41d96ed9fdeb2430"
+    },
+    {
+      "stage": "runs/balloon-proposals-20261005",
+      "parent": "runs/balloon-dtr-v10-20261003/teacher.keras",
+      "parent_sha256": "95fb0feab4455f6602c553c01f5750d1a3b610e142df7ab63b2c838394832a67",
+      "artifact": "runs/balloon-proposals-20261005/teacher.keras",
+      "sha256": "47733772eeee7c937374239b6280e09558418592c2c006442e5a92ae1abd40ce",
+      "data_manifest_sha256": "263f502def55711c2263149b85cd3d862114d439195890551a09e661c5894115"
+    },
+    {
+      "stage": "runs/balloon-green-purple-teacher-20261012",
+      "parent": "runs/balloon-proposals-20261005/teacher.keras",
+      "parent_sha256": "47733772eeee7c937374239b6280e09558418592c2c006442e5a92ae1abd40ce",
+      "artifact": "runs/balloon-green-purple-teacher-20261012/teacher.keras",
+      "sha256": "01f8f69a1a64ab0b8dc3c110edfa85d0a828bebc4dedc5c18515c0a8ac0ac9dd",
+      "data_manifest_sha256": "78b129262b3c44f5cccc1920e8148e96bf9cf7fb1c5985ba2afe958c7c9f104a"
+    },
+    {
+      "stage": "runs/balloon-green-purple-context-20261012",
+      "parent": "runs/balloon-green-purple-teacher-20261012/teacher.keras",
+      "parent_sha256": "01f8f69a1a64ab0b8dc3c110edfa85d0a828bebc4dedc5c18515c0a8ac0ac9dd",
+      "artifact": "runs/balloon-green-purple-context-20261012/student.keras",
+      "sha256": "0b94463b121aaebb4a7b08ae4ed44744667ca56a173b82955128a0c0ca6f82dc",
+      "data_manifest_sha256": "78b129262b3c44f5cccc1920e8148e96bf9cf7fb1c5985ba2afe958c7c9f104a"
+    }
+  ],
+  "scope": "Selected flight-deployed v1.1.0 stage checkpoints; v1.0.0 remains frozen unchanged",
+  "deployment_approved": false
+}

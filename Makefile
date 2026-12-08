@@ -21,5 +21,5 @@ viewer:
 
 webcam:
 	uv run --locked python webcam_app.py --allow-unvalidated \
-	  --goal-model models/v1.0.0/goal/student.float.tflite \
-	  --balloon-model models/v1.0.0/balloon/student.int8.tflite
+	  --goal-model models/v1.1.0/goal/student.float.tflite \
+	  --balloon-model models/v1.1.0/balloon/student.float.tflite

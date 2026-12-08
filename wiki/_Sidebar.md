@@ -17,6 +17,8 @@
 - [[Bench Testing and Verification|Bench-Testing-and-Verification]]
 - [[Deployment and Operations|Deployment-and-Operations]]
 
-**Source**
-- [Repository](https://github.com/CaswellRyder/d-shift)
+**Source & Hubs**
+- [GitHub Repository](https://github.com/CaswellRyder/d-shift)
+- [Hugging Face Models](https://huggingface.co/CaswellRyder/d-shift-models)
+- [Hugging Face Dataset](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision)
 - [Flight driver integration notes](https://github.com/CaswellRyder/d-shift/blob/main/firmware/dtr_esp32_flight_driver/FLIGHT_INTEGRATION.txt)

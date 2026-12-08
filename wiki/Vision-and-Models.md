@@ -56,14 +56,14 @@ Each crop is resized to **64x64 RGB** (Pillow bilinear stretch) and classified. 
 detection is kept at softmax score **0.8** or higher, then duplicate and nested-rim
 suppression removes repeats.
 
-| Model | Classes | Format | Size | Parameters |
-| --- | --- | --- | --- | --- |
-| Balloon student | background, green_balloon, purple_balloon | INT8 (integer-only verified) | 10,640 bytes | 6,131 |
-| Goal student | background, orange_circle, orange_square, orange_triangle, yellow_circle, yellow_square, yellow_triangle | float32 | 68,064 bytes | 16,183 |
-| Goal student | same | INT8 | 22,512 bytes | 16,183 |
+| Model | Release | Classes | Format | Size | Parameters |
+| --- | --- | --- | --- | ---: | ---: |
+| Balloon student (flight default) | `v1.1.0` | background, green_balloon, purple_balloon | float32 (also INT8 `21,888 B`) | 66,000 bytes | 15,667 |
+| Goal student (flight default) | `v1.1.0` / `v1.0.0` | background + 6 orange/yellow hoop shapes | float32 (also INT8 `22,512 B`) | 68,064 bytes | 16,183 |
+| Balloon student (initial baseline) | `v1.0.0` | background, green_balloon, purple_balloon | INT8 (integer-only verified) | 10,640 bytes | 6,131 |
 
-The default pairing (also used by `make webcam`) is the INT8 balloon model with the
-float goal model.
+The December Pi Zero 2 W flight pair (also used by `make webcam`) is the `v1.1.0`
+Context-16K float32 pair (`66,000 B` balloon + `68,064 B` goal).
 
 Both students were trained by **knowledge distillation**. A teacher built on the
 pretrained MobileNetV4 Conv-Small backbone was fine-tuned at 96x96 on reviewed arena
@@ -149,20 +149,23 @@ progression and use `scripts/pi_zero2_resource_probe.py` to re-measure on your b
 
 ![Onboard inference and search latency progression from Oct to Dec 2026](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/semester-inference-latency.png)
 
-## Frozen model release: `models/v1.0.0/`
+## Model releases: `models/v1.1.0/` and `models/v1.0.0/`
 
-All 30 committed files under `models/v1.0.0/` are byte-for-byte identical to the
-original `v1.0.0` Git tag (`git diff v1.0.0 HEAD -- models/v1.0.0/` is empty). Every
-runtime speedup from October 6 through December 6 (from 63.82 ms down to 1.62 ms/crop
-on the goal model, and 1.31 FPS up to 20.02 FPS) came from scheduling, multi-resolution
-sensing, native TFLite compilation, and hardware upgrades rather than modifying v1
-weights in place.
+All 30 committed files under `models/v1.0.0/` remain byte-for-byte identical to the
+original `v1.0.0` Git tag (`git diff v1.0.0 HEAD -- models/v1.0.0/` is empty).
+`models/v1.1.0/` ships the exact model pair deployed on the Raspberry Pi Zero 2 W in
+December 2026: the October 12 Context-16K FP32/INT8 green/purple balloon classifier
+(`3339fd68...`, trained with EngDes2 red/blue drone crops as background hard negatives,
+**99.59%** crop validation accuracy across 1,478 crops) alongside the byte-identical
+`v1.0.0` Context-16K goal classifier (`147671bb...`, **98.31%** crop validation
+accuracy across 1,773 crops).
 
-*(Deployment note: the shipped goal model `147671bb...` ran unchanged on the Pi Zero 2 W
-in December. For balloon detection on the December Pi SD card, an October 12 local
-green/purple Context-16K FP32 bundle `3339fd68...` trained with EngDes2 red/blue drone
-crops as background hard negatives was used alongside the frozen `v1.0.0` goal weights,
-leaving the tagged `models/v1.0.0/` directory untouched.)*
+Full releases including the 96x96 MobileNetV4-Conv-Small Keras teacher checkpoints,
+cross-compiled ARMv6 and ARM64 TensorFlow Lite `v2.20.0` C libraries, and the cleaned
+CC BY 4.0 grouped dataset are published on Hugging Face Hub:
+
+- **Models & runtimes:** [CaswellRyder/d-shift-models](https://huggingface.co/CaswellRyder/d-shift-models)
+- **Cleaned grouped dataset:** [CaswellRyder/d-shift-dtr-vision](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision)
 
 | File | Purpose |
 | --- | --- |
@@ -178,10 +181,11 @@ or hash does not match unless it is explicitly told to allow unvalidated models.
 
 Validation results from `report.json`:
 
-| Model | Validation samples | Accuracy (float) | Accuracy (INT8) |
-| --- | --- | --- | --- |
-| Balloon | 1,178 crops | 99.41% | 99.41% |
-| Goal | 1,773 crops | 98.31% | 98.31% |
+| Model | Release | Validation samples | Accuracy (float) | Accuracy (INT8) |
+| --- | --- | ---: | ---: | ---: |
+| Balloon (Context-16K, red/blue drone negatives) | `v1.1.0` | 1,478 crops | 99.59% | 99.59% |
+| Goal (Context-16K) | `v1.1.0` / `v1.0.0` | 1,773 crops | 98.31% | 98.31% |
+| Balloon (Tiny-6K initial baseline) | `v1.0.0` | 1,178 crops | 99.41% | 99.41% |
 
 These are crop-level numbers on a validation split we also used during development.
 They are not full-frame detection rates and not a held-out field test. Both reports
