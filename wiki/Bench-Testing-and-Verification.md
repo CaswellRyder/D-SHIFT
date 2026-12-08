@@ -129,6 +129,8 @@ measurements. `scripts/sim_flight_sensitivity.py` replays a recorded run under
 alternate physical assumptions to see which ones matter. Treat simulator results as
 a check on logic and signs, not as a prediction of real flight.
 
+![Synthetic 3D simulator camera frames for balloons and goals](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/sim-camera-frames.png)
+
 ## Hardware bench checks
 
 | Script | Use |

@@ -143,6 +143,8 @@ a capture. It requires the capture phase, a balloon seen within the last 1.5 s, 
 with no timeout in between. Echoes recorded before capture started are ignored. A
 stale median or one stray echo off a wall cannot trigger it.
 
+![Dynamic acoustic capture placement study](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/sim3d-acoustics-dynamic.png)
+
 ## Scoring and reset
 
 1. **Goal phase.** The Pi sends `TRACK` toward the nearest goal of our color (or
@@ -181,6 +183,10 @@ term:
 If the IMU is missing or unhealthy, the controller falls back to a derivative of the
 vision bearing (`kYawKdPerDegS = 0.003`, clamp 0.15), which is noisier but keeps AUTO
 usable.
+
+![Simulated yaw settling with BNO055 IMUPLUS damping vs vision-only](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/bno055-yaw-damping.png)
+
+![3D bidirectional ESC vs 1D unidirectional ESC yaw settling](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/yaw-response-3d-vs-1d.png)
 
 ## Mode arbiter
 

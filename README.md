@@ -14,6 +14,8 @@ operator commands with the Pi. Its browser console shows a 3D spatial target
 map. The screwless Split-Deck mount was designed in CadQuery and includes
 printable carriers for the camera and electronics.
 
+![Split-Deck CAD mounting kit](mechanical/splitdeck-mount/mount-overview.png)
+
 ## Quick start
 
 Use Python 3.11 and uv. From the repository root, install the locked desktop

@@ -1,5 +1,7 @@
 # Split-Deck mount
 
+![Split-Deck mounting kit overview](mount-overview.png)
+
 Print **splitdeck-dual-sonar-print-set.3mf** for the stock 45 mm camera layout (D) with dual HC-SR04 mounting. It includes the level camera wedge, snap-in board carriers, dual-sonar hangers/keys and top battery sled. **splitdeck-dual-sonar-alternates.3mf** holds the additional pieces for the 150 mm nose camera (E) and the optional 15° down wedge for D. Both layouts share the removable camera shoe. Choose the layout before bonding the Pi and Echo bases.
 
 **Bring a longer IMU lead.** The modeled route from the plugged forward STEMMA QT socket to the four XIAO terminals measures 79.1–84.2 mm. Allowing 15 mm for handling requires at least **99.2 mm of usable wire**, measured between terminations. The reported 56 mm lead falls short. You also need two soft battery straps that fit the 1.7 × 8.3 mm slots, removable camera-head tape, suitable balsa-to-filament adhesive and the actual fitted plugs.
@@ -21,6 +23,10 @@ The supplied **114.3 mm** is the full outside platform width. The **44.45 mm** d
 
 ## Nominal CAD and simulation
 
+![Split-Deck D and E orthographic projections](orthographic-views.png)
+
+![Split D aft bay BNO055 and XIAO placement](bno055-split-d-underside.png)
+
 Coordinates are deck millimetres from the black lift fan center, X forward, Y right and Z up. Z = 0 is the underside of the deck and +6 mm is its nominal top. The right-handed STEP uses (X, −Y, Z). The Pi board center is (119, −16, −12.8) for D and (119, 0, −12.8) for E. XIAO datum (−72, 32, −9), BNO055 center (−72, −24, −8) and sonar face midpoint (184, 24, −15.5) are common. The shifter moves from (132, 24, −8) to (132, 32, −8).
 
 | Layout | Lens in deck mm | Installed PETG | Floor gap | Gap outside R53 | PCB to crossbar | Ribbon path |
@@ -37,12 +43,16 @@ For the level camera survey, the study used funnel datum (275, 0, 92) mm. Subtra
 
 ## Print and inspect
 
+![Dual-sonar aft cradle and 23-part plate layout](dual-sonar-preview.png)
+
+![First-layer toolpath verification at Z = 0.20 mm](first-layer-plate.png)
+
 Use the supplied orientations, PETG, a 0.4 mm nozzle, 0.20 mm layers, three perimeters, 20% infill and supports off. The two 3MFs contain separate millimetre meshes with stock build-plate positions. Select the profile for your own printer and material. All modeled adhesion feet are permanent and included in the installed masses. Inspect the first layer and test each small latch before installing a board.
 
 | Sliced plate | Parts | Longest perimeter span | Including bridge infill | Loose-extrusion warnings | Low-adhesion warnings |
 |---|---:|---:|---:|---:|---:|
 | splitdeck-dual-sonar-print-set.3mf | 23 | 2.924 mm | 2.924 mm | 0 | 0 |
-| splitdeck-dual-sonar-alternates.3mf | 6 | 1.780 mm | 1.780 mm | 0 | 0 |
+| splitdeck-dual-sonar-alternates.3mf | 10 | 1.780 mm | 1.780 mm | 0 | 0 |
 
 Running `splitdeck.py` or `dual_sonar.py` can also regenerate full color STEP assemblies (`splitdeck-mount.step` for D and `splitdeck-E.step` for E) containing the installed printed parts, nominal devices, cable routing and airframe references (omitted from Git to keep repository size small). Free lead ends and overmolds are fit proxies. In **cad-checks.json** and **dual-sonar-checks.json**, each layout includes installed collisions, clearance and service measurements. The slice pass also checks bridge infill. The per-object perimeter reports use the preceding layer's mesh section plus 0.20 mm lateral support and measure the longest contiguous unsupported span and individual move.
 

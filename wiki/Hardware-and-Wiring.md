@@ -102,6 +102,8 @@ at **115200 8N1**.
   as positive `gz` (`kImuYawRateSign = 1.0`).
 - The IMU is optional. If it is missing, AUTO falls back to vision-rate damping.
 
+![Split D aft bay BNO055 and XIAO underside layout](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/mechanical/splitdeck-mount/bno055-split-d-underside.png)
+
 ## Optional HC-SR04 ultrasonic sensor
 
 The sensor runs on the Pi, not the ESP32. It uses pigpio DMA edge timing so CPU load

@@ -57,6 +57,8 @@ The camera mount files in `configs/` are the lens position minus the funnel datu
 in metres: `[-0.0865, -0.016, -0.1125]` for D level and `[0.007, 0, -0.108]` for E
 level. See [[Vision and Models|Vision-and-Models]].
 
+![Split-Deck D and E orthographic projections](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/mechanical/splitdeck-mount/orthographic-views.png)
+
 ## Parts
 
 | Group | Parts | Notes |
@@ -80,6 +82,8 @@ level. See [[Vision and Models|Vision-and-Models]].
 
 `dual-sonar-checks.json` records `screwless_verified: true` and `screw_count: 0`.
 
+![Dual-sonar aft cradle, underside plan, and 23-part build plate](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/mechanical/splitdeck-mount/dual-sonar-preview.png)
+
 The forward sonar and camera are close together. The 98.6 x 81.1 degree camera
 frustum clears the sonar in all three layouts, and the stock D camera clears both
 +/-15 degree sonar cones. In layout E the nose camera hardware sits inside the sonar
@@ -95,6 +99,8 @@ release the catches, lower the board 7 mm and shift it 11 mm toward vehicle left
 **Bring a longer IMU lead.** The modeled route from the forward STEMMA QT socket to the
 XIAO terminals is 79.1 to 84.2 mm. With 15 mm for handling, the lead must have at
 least **99.2 mm** of usable wire. A 56 mm lead is too short.
+
+![Split D aft bay BNO055 and XIAO underside layout](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/mechanical/splitdeck-mount/bno055-split-d-underside.png)
 
 ### Battery trim sled
 
@@ -127,8 +133,7 @@ At the rearmost detent the pack overhangs the aft panel by 9.0 mm.
 | `splitdeck-dual-sonar-print-set.3mf` | 23 | 198.5 x 172.4 mm | 32.66 g | 2.924 mm | 0 |
 | `splitdeck-dual-sonar-alternates.3mf` | 10 | 141.8 x 69.7 mm | 9.14 g | 1.780 mm | 0 |
 
-The kit README still refers to `splitdeck-print-set.3mf` and
-`splitdeck-alternates.3mf`. The files that ship are the dual-sonar plates above.
+![First-layer slicer toolpath inspection at Z = 0.20 mm](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/mechanical/splitdeck-mount/first-layer-plate.png)
 
 The CAD checks cover geometry and toolpaths only. Snap force, wood deflection, glue
 strength, acoustic behavior and loaded balance still need the bench test below.
@@ -186,9 +191,6 @@ Matplotlib, VTK and Pillow.
 cd mechanical/splitdeck-mount
 python splitdeck.py --out ./build --slicer "/path/to/PrusaSlicer"
 ```
-
-`splitdeck-kit.sha256` holds the SHA-256 of the packaged `splitdeck-kit.zip`, so a
-downloaded copy of the kit can be checked before use.
 
 ## Related pages
 

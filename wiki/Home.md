@@ -15,6 +15,8 @@ This wiki documents the final state of the code. Every pin number, timing consta
 and protocol byte quoted here was checked against the source files listed on each
 page. When the wiki and the source disagree, the source is correct.
 
+![Split-Deck CAD mounting kit](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/mechanical/splitdeck-mount/mount-overview.png)
+
 ## Final system snapshot
 
 | Subsystem | What we used | Source |
@@ -66,10 +68,6 @@ flowchart LR
 | `models/v1.0.0/` | Frozen classifier release with checksums and provenance |
 | `configs/` | Detection profiles, camera mounts, target sizes and dataset boundaries |
 | `lab_kit/` | Portable laptop tools for the flight lab |
-
-Older sketches in `firmware/` (`esp32_manual_motors`, `esp32_command_contract`,
-`esp32_link_reference`) are earlier protocol versions and do not talk to the current
-`pi-link` bridge.
 
 ## Publishing this wiki
 

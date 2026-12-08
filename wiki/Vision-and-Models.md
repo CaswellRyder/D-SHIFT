@@ -216,6 +216,8 @@ from a measured survey. When a mount is configured, the mission checks that the 
 falls inside the funnel envelope (half width 0.18 m, from -0.080 m to +0.156 m
 vertically) instead of using a simple centered-in-frame test.
 
+![Synthetic camera views across mount placements and target classes](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/sim3d-vision-frames.png)
+
 ## Dataset boundary: EngDes2 `IMG_` family
 
 The EngDes2 red/blue export contains a family of files named `IMG_*`. That entire
