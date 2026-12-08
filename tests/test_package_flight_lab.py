@@ -80,7 +80,7 @@ def test_package_contains_only_allowed_material_and_preserves_models(fixture):
 @pytest.mark.parametrize('local_markdown', [False, True])
 def test_package_never_requires_or_includes_local_markdown(fixture, local_markdown):
     if local_markdown:
-        for relative in ('README.md', 'THIRD_PARTY_NOTICES.md', 'docs/TODAY_LAB.md',
+        for relative in ('README.md', 'docs/TODAY_LAB.md',
                          'docs/LENS_CALIBRATION.md', 'lab_kit/README.md',
                          'lab_kit/READ ME FIRST.md', 'lab_kit/OWNERSHIP AND STATUS.md',
                          'lab_kit/private.MD', 'lab_kit/private.markdown'):
@@ -95,8 +95,9 @@ def test_package_never_requires_or_includes_local_markdown(fixture, local_markdo
     with tarfile.open(root / 'Pi Bundle/pi-bundle.tar.gz') as archive:
         assert not any(Path(name).suffix.lower() in ('.md', '.markdown', '.mdown', '.mkd')
                        for name in archive.getnames())
-        for name in ('LICENSE', 'THIRD_PARTY_NOTICES.txt'):
-            assert archive.extractfile(name).read() == (fixture['repo'] / name).read_bytes()
+        assert archive.extractfile('LICENSE').read() == (fixture['repo'] / 'LICENSE').read_bytes()
+        assert archive.extractfile('THIRD_PARTY_NOTICES.txt').read() == (
+            fixture['repo'] / 'THIRD_PARTY_NOTICES.md').read_bytes()
 
 
 def test_all_archive_files_have_exact_hashes_and_commands_are_executable(fixture, tmp_path):
@@ -210,7 +211,7 @@ def test_existing_destination_is_never_overwritten(fixture, target):
 
 
 @pytest.mark.parametrize('relative', ['lab_kit/Laptop/flight_lab.py',
-                                    'lab_kit/START HERE.html', 'THIRD_PARTY_NOTICES.txt'])
+                                    'lab_kit/START HERE.html', 'THIRD_PARTY_NOTICES.md'])
 def test_missing_template_cleans_private_staging_without_publishing(fixture, relative):
     (fixture['repo'] / relative).unlink()
     with pytest.raises(ValueError, match='Required regular file'):

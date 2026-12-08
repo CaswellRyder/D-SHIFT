@@ -149,8 +149,7 @@ def snapshot_sources(repo, folder):
         path = repo / 'configs' / name
         if path.is_file():
             selected.append(path)
-    for name in ('README.md', 'pyproject.toml', 'uv.lock', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
-                 'THIRD_PARTY_NOTICES.md'):
+    for name in ('README.md', 'pyproject.toml', 'uv.lock', 'LICENSE', 'THIRD_PARTY_NOTICES.md'):
         path = repo / name
         if path.is_file():
             selected.append(path)

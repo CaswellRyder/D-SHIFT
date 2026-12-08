@@ -18,7 +18,7 @@ PI_FILES = ('src/dtr/static/flight_lab.html', 'scripts/pi_flight_loop.py',
             'scripts/pi_flight_lab.py', 'scripts/calibrate_lens.py',
             'scripts/lab_session.py',
             'configs/camera_mount.json', 'configs/target_sizes.json',
-            'LICENSE', 'THIRD_PARTY_NOTICES.txt')
+            'LICENSE', 'THIRD_PARTY_NOTICES.md')
 TEMPLATES = ('Laptop/flight_lab.py', 'Laptop/pi_helper.py',
              'Start Flight Lab.command', 'Download Captures.command',
              'Verify Package.command', 'connection.example.json')
@@ -128,9 +128,12 @@ def package(repo, balloon_model, goal_model, runtime, output, source_revision,
         bundle = staging / 'Pi Bundle'
         for relative in PI_FILES:
             source = relative
+            destination = relative
             if relative == 'configs/camera_mount.json' and mount_profile is not None:
                 source = MOUNT_PROFILES[mount_profile]
-            copy_file(repo / source, bundle / relative, repo)
+            elif relative == 'THIRD_PARTY_NOTICES.md':
+                destination = 'THIRD_PARTY_NOTICES.txt'
+            copy_file(repo / source, bundle / destination, repo)
         copy_file(repo / 'scripts/lab_session.py', staging / 'Laptop/lab_session.py', repo)
         if lens is not None:
             if digest(lens_calibration) != lens['source_calibration_sha256']:
