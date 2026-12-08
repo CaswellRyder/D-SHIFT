@@ -43,10 +43,24 @@ flowchart LR
     PI <-- UDP v5 --> LAP[Laptop console]
 ```
 
+## Semester performance snapshot
+
+Between September 28 and December 7, 2026, onboard inference latency dropped **39.4x**
+(from 63.82 ms to 1.62 ms per 64x64 crop), full-frame goal search dropped **23.0x**
+(from 761.4 ms to 33.1 ms), live vision throughput rose from **1.31-2.85 FPS** to a
+sustained **20.02 FPS** (14.4 full searches/s over a 10-minute Pi Zero 2 W soak), and
+yellow-goal localization F1 climbed from **7.78%** (uncalibrated RGB blobs) to
+**89.71%** (254/256 target frames). See
+[[Semester Evolution and Performance|Semester-Evolution-and-Performance]] for the full
+chronology, hardware benchmarks, and rejected experiments.
+
+![Vision loop throughput and frame-gap evolution from Oct to Dec 2026](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/semester-throughput-evolution.png)
+
 ## Pages
 
 | Page | Covers |
 | --- | --- |
+| [[Semester Evolution and Performance|Semester-Evolution-and-Performance]] | Start-to-finish numbers, latency/FPS/accuracy charts, soak telemetry and lessons learned |
 | [[System Architecture|System-Architecture]] | End-to-end data flow, timing budget, failure and safety boundaries |
 | [[Hardware and Wiring|Hardware-and-Wiring]] | Pinouts for the Pi and XIAO, BNO055 and HC-SR04 wiring, power, ESC limits |
 | [[Vision and Models|Vision-and-Models]] | Proposals, classifiers, tracker, search worker, frozen v1.0.0 models, lens geometry |

@@ -1,6 +1,7 @@
 ### D-SHIFT
 
 - [[Home|Home]]
+- [[Semester Evolution and Performance|Semester-Evolution-and-Performance]]
 
 **System**
 - [[System Architecture|System-Architecture]]

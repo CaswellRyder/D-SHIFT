@@ -16,6 +16,26 @@ printable carriers for the camera and electronics.
 
 ![Split-Deck CAD mounting kit](mechanical/splitdeck-mount/mount-overview.png)
 
+## Performance progression (Sep-Dec 2026)
+
+| Metric | Early semester (Oct 5, Pi Zero W) | Final build (Dec 6, Pi Zero 2 W) | Gain |
+| --- | ---: | ---: | ---: |
+| Single 64x64 crop CNN (Context-16K FP32) | 63.82 ms (85.77 ms INT8) | 1.62 ms (1 thread, ARM64) | 39.4x faster |
+| Full-frame goal search (595 dev images) | 761.4 ms mean | 33.1 ms med / 45.6 ms p95 | 23.0x faster |
+| Live camera loop rate | 1.31 FPS stateless / 2.85 FPS live | 20.02 FPS (14.4 searches/s) | 7.0x live |
+| Worst-case camera frame gap | ~650 ms (blocking search) | 68.7 ms (10-min live soak) | 9.5x smoother |
+| Yellow goal localization F1 (595 dev images) | 7.78% RGB blobs / 46.48% first CNN | 89.71% (254/256 target frames) | +43.2 pts |
+| Simulated yaw settling (+8/-8 deg, 3D ESC) | 6.3-7.0 deg overshoot, ~16 s dwell | 0.0 deg overshoot, ~3.0 s dwell (BNO055) | 5.2x faster |
+| Physical Pi-to-XIAO I2C link (5 min, 20 Hz) | No link | 301/301 polls, 6,000 acks, 0 bus errors | Verified |
+
+![Onboard inference and search latency progression](docs/images/semester-inference-latency.png)
+
+![Vision loop throughput and frame-gap evolution](docs/images/semester-throughput-evolution.png)
+
+For the full start-to-finish engineering breakdown, distillation curves, 10-minute
+endurance soak telemetry, and rejected experiments, see
+[Semester Evolution and Performance](wiki/Semester-Evolution-and-Performance.md).
+
 ## Quick start
 
 Use Python 3.11 and uv. From the repository root, install the locked desktop

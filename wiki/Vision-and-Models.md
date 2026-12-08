@@ -109,17 +109,26 @@ The flight service pins threads to keep the Zero 2 W predictable:
 
 ### Measured throughput
 
-Measured on the original single-core Pi Zero W with the same design (3-shape goal
-search, 4 balloon crops, I2C sending on):
+On the original single-core Pi Zero W (Oct 15, 3-shape goal search, 4 balloon crops,
+I2C sending on):
 
-| Phase | Tracker rate | Full search median | Full search p90 |
-| --- | --- | --- | --- |
-| Goal | 19.7 FPS | 0.36 s | 0.50 s |
-| Balloon (4 crops) | 19.9 FPS | 0.80 s | 0.82 s |
+| Board and phase | Tracker rate | Full search latency | Max frame gap |
+| --- | ---: | ---: | ---: |
+| Pi Zero W (ARMv6), goal | 19.7 FPS | 360 ms median / 500 ms p90 | 95 ms |
+| Pi Zero W (ARMv6), balloon (4 crops) | 19.9 FPS | 800 ms median / 820 ms p90 | 103 ms |
+| Pi Zero 2 W (ARM64), 595-image goal replay | 20.0 FPS live | 33.1 ms median / 45.6 ms p95 | n/a |
+| Pi Zero 2 W (ARM64), 595-image balloon replay | 20.0 FPS live | 48.2 ms median / 60.5 ms p95 | n/a |
+| Pi Zero 2 W (ARM64), 10-min live soak (8,654 searches) | 20.02 FPS median | 68.4 ms median / 99.9 ms max refresh | 68.7 ms |
 
-Moving the search into its own process cut the longest gap between tracker updates
-from about 650 ms to under 100 ms. The Zero 2 W has four cores and more headroom; use
-`scripts/pi_zero2_resource_probe.py` to re-measure on your board.
+Moving the search into its own process cut the longest gap between tracker updates on
+the single-core Zero W from about 650 ms to under 105 ms. Moving to the quad-core
+Zero 2 W with the custom ARM64 TFLite library dropped single-crop latency from
+63.82 ms (stock ARMv6) and 23.64 ms (rebuilt ARMv6) down to **1.62 ms** on 1 thread
+(1 thread beat 2-4 threads by ~35% because thread sync cost outweighs a 16K CNN). See
+[[Semester Evolution and Performance|Semester-Evolution-and-Performance]] for the full
+progression and use `scripts/pi_zero2_resource_probe.py` to re-measure on your board.
+
+![Onboard inference and search latency progression from Oct to Dec 2026](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/semester-inference-latency.png)
 
 ## Frozen model release: `models/v1.0.0/`
 
@@ -145,6 +154,8 @@ Validation results from `report.json`:
 These are crop-level numbers on a validation split we also used during development.
 They are not full-frame detection rates and not a held-out field test. Both reports
 are marked `INTEGRATION_CANDIDATE_UNVALIDATED`.
+
+![Goal accuracy progression and shipped v1.0.0 distillation learning curves](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/semester-model-accuracy.png)
 
 Check the release before deploying:
 

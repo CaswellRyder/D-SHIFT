@@ -141,6 +141,18 @@ a check on logic and signs, not as a prediction of real flight.
 | `scripts/pi_zero2_resource_probe.py` | Stationary resource and latency measurements on the Pi (read-only HTTP) |
 | `scripts/verify_current_models.py` | Model checksums and, with `--smoke`, inference probes |
 
+Final Pi Zero 2 W hardware endurance benchmarks (Dec 6, 2026):
+
+- **10-minute live camera soak (`pi_zero2_resource_probe.py`, 601 samples):** 20.02 FPS
+  median, 8,654 background searches (~14.4/s, 68.4 ms median / 99.9 ms max refresh),
+  68.7 ms max frame gap, 53.7 C peak SoC temperature, 195.1 MiB minimum available RAM,
+  zero throttle events, zero OOM kills, and zero worker errors or restarts.
+- **5-minute physical Pi-to-XIAO I2C link soak (`record_paused_bench.py`):** 301/301
+  scheduled polls passed, 6,000 controller `E1` acknowledgements at 20 Hz, zero I2C bus
+  errors, and verified E-stop latch/reset, link-loss failsafe, and warm reboot recovery.
+
+![Final Pi Zero 2 W 10-minute live endurance soak telemetry](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/zero2w-soak-telemetry.png)
+
 ### I2C clock-stretch check
 
 Run this on the real Pi and XIAO pair before any flight:
