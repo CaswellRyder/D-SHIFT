@@ -61,6 +61,16 @@ static E3Frame master_read() {
   return s;
 }
 
+static E5Frame master_diag() {
+  uint8_t request[kFrameSize] = {kMagicE4, kVersion};
+  request[kCrcOffset] = crc8(request);
+  Wire.master_write(request, sizeof(request));
+  const auto reply = Wire.master_read();
+  E5Frame diag;
+  CHECK(reply.size() == kFrameSize && decode_e5(reply.data(), diag));
+  return diag;
+}
+
 // One Pi cycle (50 ms): write E1 (+E2), let the sketch loop run, read E3.
 static E3Frame cycle(uint32_t epoch, Mode mode, uint8_t flags, int up = 0, uint8_t ttl = 0, bool e2 = false) {
   master_e1(epoch, mode, flags, up, ttl);
@@ -106,6 +116,26 @@ int main() {
   s = cycle(1, Mode::PAUSE, E1_SESSION_SYNC);
   CHECK(s.session == kSession && s.ack_result == static_cast<uint8_t>(AckResult::APPLIED));
   CHECK(s.flags & E3_PHYSICAL_ENABLE);
+  const auto beforeDiag = Wire.master_read();
+  const uint32_t beforeDiagFaults = arbiter.rx_faults();
+  const uint32_t beforeDiagEpoch = arbiter.control_epoch();
+  E5Frame diag = master_diag();
+  CHECK(rxCount == 0 && Wire.master_read() == beforeDiag);
+  CHECK((diag.build_flags & E5_DRY_RUN) == (DTR_BENCH_DRY_RUN ? E5_DRY_RUN : 0));
+  CHECK((diag.build_flags & E5_AIRFRAME_4FAN) == (DTR_AIRFRAME_4FAN ? E5_AIRFRAME_4FAN : 0));
+  CHECK((diag.build_flags & E5_ESC_3D) == (DTR_ESC_3D_MODE ? E5_ESC_3D : 0));
+  CHECK((diag.build_flags & E5_IMU_ENABLED) == (DTR_IMU_ENABLED ? E5_IMU_ENABLED : 0));
+  CHECK((diag.build_flags & E5_IMU_UART) == (DTR_IMU_UART ? E5_IMU_UART : 0));
+  CHECK((diag.build_flags & (E5_OUTPUTS_READY | E5_HW_FAULT)) == E5_OUTPUTS_READY);
+  CHECK((diag.state_flags & (E5_HAS_SESSION | E5_PAUSE_LATCHED)) == (E5_HAS_SESSION | E5_PAUSE_LATCHED));
+  CHECK(!(diag.state_flags & E5_IMU_FRESH) && diag.gz == INT16_MIN && diag.pitch == INT16_MIN &&
+        diag.roll == INT16_MIN);
+  loop();
+  E3Frame afterDiag = master_read();
+  CHECK(arbiter.rx_faults() == beforeDiagFaults && arbiter.control_epoch() == beforeDiagEpoch);
+  CHECK(afterDiag.session == s.session && afterDiag.actual_mode == s.actual_mode && afterDiag.flags == s.flags &&
+        afterDiag.last_e1_seq == s.last_e1_seq && afterDiag.last_e2_seq == s.last_e2_seq &&
+        afterDiag.ack_magic == s.ack_magic && afterDiag.ack_seq == s.ack_seq && afterDiag.ack_result == s.ack_result);
   // SESSION_SYNC disarmed: an ARM_HOLD carried straight across it is ignored.
   for (int i = 0; i < 44; ++i) {
     s = cycle(2, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID | E1_ARM_HOLD, 0, 20);
@@ -115,10 +145,18 @@ int main() {
   CHECK(!arbiter.need_arm_release());
   for (int i = 0; i < 44; ++i) {
     s = cycle(2, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID | E1_ARM_HOLD, 0, 20);
+    if (i == 10) {
+      diag = master_diag();
+      CHECK((diag.state_flags & E5_ARM_HOLDING) && diag.arm_hold_10ms > 0 &&
+            diag.arm_hold_10ms == arbiter.arm_hold_ms(lastStatusPubMs) / 10u);
+    }
   }
   CHECK(s.flags & E3_ARMED);
   for (int i = 0; i < 8; ++i) s = cycle(2, Mode::MANUAL, E1_DEADMAN | E1_MANUAL_AXES_VALID, 600, 20);
   CHECK((s.flags & E3_MANUAL_FRESH) && s.ack_result == static_cast<uint8_t>(AckResult::APPLIED));
+  diag = master_diag();
+  CHECK(diag.motors[MOTOR_LIFT] > 0 && diag.uptime_s == millis() / 1000u);
+  for (int i = 0; i < kMotorCount; ++i) CHECK(diag.motors[i] == hal.last.m[i]);
 #if DTR_BENCH_DRY_RUN
   CHECK(shim::ledc_write_calls == 0 && hal.last.m[MOTOR_LIFT] >= 550);
 #else
@@ -192,6 +230,14 @@ int main() {
   Wire.master_write(shortFrame, sizeof(shortFrame));
   loop();
   CHECK(arbiter.rx_faults() == faults_before + 1);
+  faults_before = arbiter.rx_faults();
+  uint8_t malformedDiag[kFrameSize] = {kMagicE4, kVersion};
+  malformedDiag[kCrcOffset] = crc8(malformedDiag) ^ 1;
+  Wire.master_write(malformedDiag, sizeof(malformedDiag));
+  Wire.master_write(malformedDiag, sizeof(malformedDiag) - 1);
+  loop();
+  master_read();
+  CHECK(arbiter.rx_faults() == faults_before + 2);
 
 #if !DTR_BENCH_DRY_RUN
   // ---- LEDC failures (real HAL only) ----
@@ -226,6 +272,8 @@ int main() {
   Serial.output.clear();
   for (int i = 0; i < 3; ++i) cycle(8, Mode::MANUAL, 0);
   CHECK(hal.hwFault() && !outputsReady && shim::ledc_detach_calls == detaches + 1);
+  diag = master_diag();
+  CHECK((diag.build_flags & (E5_OUTPUTS_READY | E5_HW_FAULT)) == E5_HW_FAULT);
   CHECK(!shim::ledc_attached[4] && shim::pin_mode[4] == OUTPUT && shim::pin_out.count(4) && shim::pin_out[4] == LOW);
   for (int pin : {1, 2, 7}) CHECK(duty(pin) == idle && shim::ledc_attached[static_cast<uint8_t>(pin)]);
   CHECK(Serial.output.find("hw_fault=1") != std::string::npos);
@@ -258,6 +306,9 @@ int main() {
   CHECK(Serial1.mock_regs[kBnoRegUnitSel] == kBnoUnitDefault);
   CHECK(Serial1.mock_regs[0x41] == 0x24 && Serial1.mock_regs[0x42] == 0x00);
   CHECK(arbiter.imu().valid && fabsf(arbiter.imu().yaw_rate_deg_s - 18.5f) < 0.1f);
+  diag = master_diag();
+  CHECK(diag.imu_state == static_cast<uint8_t>(ImuState::READY) && (diag.state_flags & E5_IMU_FRESH));
+  CHECK(diag.gz == 185 && diag.pitch == 15 && diag.roll == -20);
   Serial.output.clear();
   Serial.feed("status\n");
   loop();
@@ -295,6 +346,9 @@ int main() {
   CHECK(Wire1.mock_regs[kBnoRegUnitSel] == kBnoUnitDefault);
   CHECK(Wire1.mock_regs[0x41] == 0x24 && Wire1.mock_regs[0x42] == 0x00);
   CHECK(arbiter.imu().valid && fabsf(arbiter.imu().yaw_rate_deg_s - 18.5f) < 0.1f);
+  diag = master_diag();
+  CHECK(diag.imu_state == static_cast<uint8_t>(ImuState::READY) && (diag.state_flags & E5_IMU_FRESH));
+  CHECK(diag.gz == 185 && diag.pitch == 15 && diag.roll == -20);
   Serial.output.clear();
   Serial.feed("status\n");
   loop();

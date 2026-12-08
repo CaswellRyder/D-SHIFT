@@ -3,6 +3,8 @@ package pibridge
 import (
 	"encoding/binary"
 	"errors"
+
+	"dtr.local/link/protocol"
 )
 
 const (
@@ -11,9 +13,28 @@ const (
 	MagicE1       = 0xE1
 	MagicE2       = 0xE2
 	MagicE3       = 0xE3
+	MagicE4       = 0xE4
+	MagicE5       = 0xE5
+	diagRevision  = 1
 	UnknownAge    = 0xFFFF
 	UnknownSigned = -32768
 	UnknownLost   = 0xFF
+)
+
+const (
+	e5DryRun uint8 = 1 << iota
+	e5Airframe4Fan
+	e5ESC3D
+	e5OutputsReady
+	e5HWFault
+	e5IMUEnabled
+)
+
+const (
+	e5ArmHolding uint8 = 1 << iota
+	e5NeedArmRelease
+	e5Stopping
+	e5IMUFresh
 )
 
 const (
@@ -208,4 +229,47 @@ func DecodeE3(p []byte) (E3, error) {
 		LastE1Seq: binary.LittleEndian.Uint16(p[18:20]), LastE2Seq: binary.LittleEndian.Uint16(p[20:22]),
 		BatteryDV: p[22],
 	}, nil
+}
+
+func EncodeE4() [FrameSize]byte {
+	p := [FrameSize]byte{MagicE4, I2CVersion}
+	p[23] = crc8b(p[:23])
+	return p
+}
+
+func DecodeE5(p []byte) (protocol.ESPDiag, error) {
+	imuStates := [...]string{"off", "probe", "cfg", "init", "ok", "retry"}
+	if len(p) != FrameSize || p[0] != MagicE5 || p[1] != I2CVersion || p[2] != diagRevision ||
+		p[23] != crc8b(p[:23]) || int(p[5]) >= len(imuStates) {
+		return protocol.ESPDiag{}, errI2CFrame
+	}
+	build, state := p[3], p[4]
+	d := protocol.ESPDiag{
+		OK: true, Rev: p[2], Build: "flight", Airframe: "legacy", ESC: "1d", IMU: imuStates[p[5]],
+		Ready: build&e5OutputsReady != 0, HWFault: build&e5HWFault != 0, IMUFresh: state&e5IMUFresh != 0,
+		Arming: state&e5ArmHolding != 0, Release: state&e5NeedArmRelease != 0, Stopping: state&e5Stopping != 0,
+		ArmMS: uint16(p[20]) * 10, UptimeS: binary.LittleEndian.Uint16(p[21:23]),
+	}
+	if build&e5DryRun != 0 {
+		d.Build = "dry_run"
+	}
+	if build&e5Airframe4Fan != 0 {
+		d.Airframe = "4fan"
+	}
+	if build&e5ESC3D != 0 {
+		d.ESC = "3d"
+	}
+	if build&e5IMUEnabled == 0 {
+		d.IMU = "disabled"
+	}
+	gz := int16(binary.LittleEndian.Uint16(p[6:8]))
+	pitch := int16(binary.LittleEndian.Uint16(p[8:10]))
+	roll := int16(binary.LittleEndian.Uint16(p[10:12]))
+	if gz != UnknownSigned && pitch != UnknownSigned && roll != UnknownSigned {
+		d.GPR = &[3]float64{float64(gz) / 10, float64(pitch) / 10, float64(roll) / 10}
+	}
+	for i := range d.Motors {
+		d.Motors[i] = int16(binary.LittleEndian.Uint16(p[12+2*i : 14+2*i]))
+	}
+	return d, nil
 }

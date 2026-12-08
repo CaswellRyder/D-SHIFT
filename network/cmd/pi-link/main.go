@@ -65,7 +65,7 @@ func run() (result error) {
 			return err
 		}
 		defer listener.Close()
-		portal = &http.Server{Handler: pibridge.Portal(listener.Addr().String()), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 4 * time.Second, WriteTimeout: 4 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
+		portal = &http.Server{Handler: pibridge.PortalWithCamera(listener.Addr().String(), source), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 4 * time.Second, WriteTimeout: 4 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
 		portalDone = make(chan error, 1)
 		go func() { portalDone <- portal.Serve(listener) }()
 	}

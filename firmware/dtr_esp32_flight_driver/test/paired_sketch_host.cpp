@@ -54,12 +54,20 @@ int main() {
     if (op == 'w') {
       uint8_t frame[dtr::kFrameSize];
       if (std::fread(frame, 1, sizeof(frame), stdin) != sizeof(frame)) return 1;
+#if defined(DTR_TEST_OLD_FIRMWARE)
+      // Exercise the old receive path: E4 went to the arbiter as an unknown
+      // frame and the request callback continued to return E3.
+      if (dtr::header_ok(frame, dtr::kMagicE4)) frame[dtr::kCrcOffset] ^= 1;
+#endif
       Wire.master_write(frame, sizeof(frame));
       if (!run_loop() || std::putchar('w') == EOF) return 1;
     } else if (op == 'r') {
       const auto frame = Wire.master_read();
       if (frame.size() != dtr::kFrameSize ||
           std::fwrite(frame.data(), 1, frame.size(), stdout) != frame.size()) return 1;
+    } else if (op == 's') {
+      // Inspect E3 without consuming a pending E5 on the simulated bus.
+      if (std::fwrite(latestStatus, 1, sizeof(latestStatus), stdout) != sizeof(latestStatus)) return 1;
     } else if (op == 'e') {
       const int enable = std::getchar();
       if (enable != '0' && enable != '1') return 1;
@@ -75,10 +83,16 @@ int main() {
       // Optional 6-byte BNO055 motion injection: int16 LE gz_cdeg_s, pitch_cdeg, roll_cdeg.
       uint8_t raw[6];
       if (std::fread(raw, 1, sizeof(raw), stdin) != sizeof(raw)) return 1;
+      const float gz = static_cast<float>(dtr::rdi16(raw)) / 100.0f;
+      const float pitch = static_cast<float>(dtr::rdi16(raw + 2)) / 100.0f;
+      const float roll = static_cast<float>(dtr::rdi16(raw + 4)) / 100.0f;
+#if DTR_IMU_UART
+      if (!Serial1.mock_bno_present) Serial1.attach_mock_bno055(dtr::IMU_UART_RX_PIN, dtr::IMU_UART_TX_PIN);
+      Serial1.set_mock_bno055_motion(gz, pitch, roll);
+#else
       if (!Wire1.mock_present) Wire1.attach_mock_bno055(dtr::IMU_I2C_ADDRESS);
-      Wire1.set_mock_bno055_motion(static_cast<float>(dtr::rdi16(raw)) / 100.0f,
-                                   static_cast<float>(dtr::rdi16(raw + 2)) / 100.0f,
-                                   static_cast<float>(dtr::rdi16(raw + 4)) / 100.0f);
+      Wire1.set_mock_bno055_motion(gz, pitch, roll);
+#endif
       if (std::putchar('i') == EOF) return 1;
     } else {
       std::fputs("unknown paired sketch operation\n", stderr);

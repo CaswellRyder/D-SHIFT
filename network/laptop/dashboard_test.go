@@ -25,6 +25,9 @@ func TestDashboardRoutesAndBoundaries(t *testing.T) {
 		{"/", "evil.invalid", "", 403, "invalid"}, {"/", "127.0.0.1:8782", "http://evil.invalid", 403, "invalid"}, {"/manual.test.mjs", "127.0.0.1:8782", "", 404, ""},
 		{"/mode.js", "127.0.0.1:8782", "", 200, "modeView"}, {"/manual.js", "127.0.0.1:8782", "", 200, "ManualStream"}, {"/spatial.js", "127.0.0.1:8782", "", 200, "SpatialGridView"},
 		{"/mode.test.mjs", "127.0.0.1:8782", "", 404, ""}, {"/app.test.mjs", "127.0.0.1:8782", "", 404, ""},
+		{"/status.js", "127.0.0.1:8782", "", 200, "deriveStatus"}, {"/bench.js", "127.0.0.1:8782", "", 200, "MotorBench"},
+		{"/status.test.mjs", "127.0.0.1:8782", "", 404, ""}, {"/bench.test.mjs", "127.0.0.1:8782", "", 404, ""},
+		{"/", "127.0.0.1:8782", "", 200, `id="bench-arm"`}, {"/", "127.0.0.1:8782", "", 200, `id="cam-snap"`}, {"/", "127.0.0.1:8782", "", 200, `id="linktest-run"`},
 		{"/", "127.0.0.1:8782", "", 200, `id="mode-manual"`}, {"/", "127.0.0.1:8782", "", 200, `id="disarm"`},
 	} {
 		r := httptest.NewRequest("GET", tc.path, nil)

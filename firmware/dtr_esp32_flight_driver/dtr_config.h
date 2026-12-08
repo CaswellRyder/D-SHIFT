@@ -75,13 +75,15 @@ constexpr uint32_t PWM_HZ = 50;
 constexpr uint8_t PWM_BITS = 14;
 constexpr uint32_t PWM_PERIOD_US = 20000;
 
-// 1D unidirectional ESC bounds (conservative 25% cap).
+// 1D unidirectional ESC bounds (full range; the AUTO/manual command limits cap actual output).
 constexpr uint16_t PWM_MIN_US = 1000;
-constexpr uint16_t PWM_MAX_US = 1250;
+constexpr uint16_t PWM_MAX_US = 2000;
 
-// 3D bidirectional micro ESC bounds (conservative +/-30% cap for FDM 3-blade props on 18000KV).
+// 3D bidirectional micro ESC bounds: full ESC range. Actual output stays lower because
+// manual keys stop at 60%, AUTO at kAutoAuthority and the capture fan at kFanThrottle.
+// Was +/-150 us (1350..1650) for the bench; lower this to cap thrust for fragile props.
 constexpr uint16_t PWM_3D_NEUTRAL_US = 1500;
-constexpr uint16_t PWM_3D_HALF_SPAN_US = 150;  // 1350..1650 us; raise only after tethered tests
+constexpr uint16_t PWM_3D_HALF_SPAN_US = 500;  // 1000..2000 us
 
 // Per-channel bidirectional capability and spin polarity (+1 normal, -1 inverted).
 #if DTR_ESC_3D_MODE

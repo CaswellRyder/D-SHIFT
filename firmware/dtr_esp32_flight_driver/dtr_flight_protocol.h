@@ -1,9 +1,10 @@
-// DTR I2C v2 wire contract: 24-byte E1 / E2 (Pi -> ESP32) and E3 (ESP32 -> Pi).
+// DTR I2C v2 wire contract: 24-byte E1/E2/E4 (Pi -> ESP32) and E3/E5 (ESP32 -> Pi).
 // Little endian, no register prefix, CRC-8 poly 0x07 init 0x00 over bytes 0..22
 // stored at byte 23. Header only; no Arduino dependency.
 #ifndef DTR_FLIGHT_PROTOCOL_H
 #define DTR_FLIGHT_PROTOCOL_H
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -16,6 +17,9 @@ constexpr uint8_t kVersion = 2;
 constexpr uint8_t kMagicE1 = 0xE1;
 constexpr uint8_t kMagicE2 = 0xE2;
 constexpr uint8_t kMagicE3 = 0xE3;
+constexpr uint8_t kMagicE4 = 0xE4;
+constexpr uint8_t kMagicE5 = 0xE5;
+constexpr uint8_t kDiagRevision = 1;
 constexpr uint8_t kSourceVision = 0x56;  // 'V' live camera
 constexpr uint8_t kSourceSim = 0x53;     // 'S' sim / replay, never drives motors
 constexpr int16_t kMissingSigned = INT16_MIN;
@@ -66,6 +70,21 @@ constexpr uint8_t E3_VISION_FRESH = 0x10;
 constexpr uint8_t E3_FAN_ACTIVE = 0x20;
 constexpr uint8_t E3_PHYSICAL_ENABLE = 0x40;
 constexpr uint8_t E3_NEEDS_SWITCH_CYCLE = 0x80;
+// E5 build flags
+constexpr uint8_t E5_DRY_RUN = 0x01;
+constexpr uint8_t E5_AIRFRAME_4FAN = 0x02;
+constexpr uint8_t E5_ESC_3D = 0x04;
+constexpr uint8_t E5_OUTPUTS_READY = 0x08;
+constexpr uint8_t E5_HW_FAULT = 0x10;
+constexpr uint8_t E5_IMU_ENABLED = 0x20;
+constexpr uint8_t E5_IMU_UART = 0x40;
+// E5 state flags
+constexpr uint8_t E5_ARM_HOLDING = 0x01;
+constexpr uint8_t E5_NEED_ARM_RELEASE = 0x02;
+constexpr uint8_t E5_STOPPING = 0x04;
+constexpr uint8_t E5_IMU_FRESH = 0x08;
+constexpr uint8_t E5_HAS_SESSION = 0x10;
+constexpr uint8_t E5_PAUSE_LATCHED = 0x20;
 
 // ---- Wrap-safe helpers --------------------------------------------------------
 // True when sequence a is strictly newer than b (RFC 1982 style, 16-bit).
@@ -176,6 +195,23 @@ struct E3Frame {
   uint8_t battery_dV = kBatteryUnavailable;
 };
 
+struct E5Frame {
+  uint8_t revision = kDiagRevision;
+  uint8_t build_flags = 0, state_flags = 0, imu_state = 0;
+  int16_t gz = kMissingSigned, pitch = kMissingSigned, roll = kMissingSigned;
+  int16_t motors[4] = {};
+  uint8_t arm_hold_10ms = 0;
+  uint16_t uptime_s = 0;
+};
+
+inline int16_t diag_tenths(float value, bool valid) {
+  if (!valid || !isfinite(value)) return kMissingSigned;
+  const float tenths = value * 10.0f;
+  if (tenths <= INT16_MIN) return INT16_MIN;
+  if (tenths >= INT16_MAX) return INT16_MAX;
+  return static_cast<int16_t>(lroundf(tenths));
+}
+
 // ---- Encoders (no validation: tests and the status path use them) -------------
 inline void encode_e1(const E1Frame& e, uint8_t out[kFrameSize]) {
   memset(out, 0, kFrameSize);
@@ -231,6 +267,22 @@ inline void encode_e3(const E3Frame& e, uint8_t out[kFrameSize]) {
   wr16(out + 18, e.last_e1_seq);
   wr16(out + 20, e.last_e2_seq);
   out[22] = e.battery_dV;
+  out[kCrcOffset] = crc8(out);
+}
+
+inline void encode_e5(const E5Frame& e, uint8_t out[kFrameSize]) {
+  out[0] = kMagicE5;
+  out[1] = kVersion;
+  out[2] = e.revision;
+  out[3] = e.build_flags;
+  out[4] = e.state_flags;
+  out[5] = e.imu_state;
+  wri16(out + 6, e.gz);
+  wri16(out + 8, e.pitch);
+  wri16(out + 10, e.roll);
+  for (int i = 0; i < 4; ++i) wri16(out + 12 + 2 * i, e.motors[i]);
+  out[20] = e.arm_hold_10ms;
+  wr16(out + 21, e.uptime_s);
   out[kCrcOffset] = crc8(out);
 }
 
@@ -340,6 +392,21 @@ inline bool decode_e3(const uint8_t* p, E3Frame& out) {
     return false;
   }
   out = e;
+  return true;
+}
+
+inline bool decode_e5(const uint8_t* p, E5Frame& out) {
+  if (!header_ok(p, kMagicE5) || p[2] != kDiagRevision) return false;
+  out.revision = p[2];
+  out.build_flags = p[3];
+  out.state_flags = p[4];
+  out.imu_state = p[5];
+  out.gz = rdi16(p + 6);
+  out.pitch = rdi16(p + 8);
+  out.roll = rdi16(p + 10);
+  for (int i = 0; i < 4; ++i) out.motors[i] = rdi16(p + 12 + 2 * i);
+  out.arm_hold_10ms = p[20];
+  out.uptime_s = rd16(p + 21);
   return true;
 }
 

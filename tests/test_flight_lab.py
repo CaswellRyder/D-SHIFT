@@ -414,6 +414,69 @@ def test_http_state_reports_replay_source_without_opening_a_camera(lab_server):
     assert lab.source.closed is False
 
 
+@pytest.mark.parametrize("capture_mode", ["raw", "legacy"])
+def test_http_snapshot_waits_for_a_frame_and_serves_rgb(lab_server, capture_mode):
+    lab, port = lab_server
+    lab.capture_mode = capture_mode
+    path = "/api/snapshot.jpg"
+    status, body, headers = request(port, "GET", path)
+    assert status == 503 and json.loads(body)["error"]
+    assert headers["Cache-Control"] == "no-store"
+
+    image = rgb()
+    image[:40, :] = (200, 30, 20)
+    with lab.lock:
+        lab._refresh_snapshot(image, time.monotonic())
+    image[:] = 0
+    status, body, headers = request(port, "GET", path)
+    assert status == 200 and headers["Content-Type"] == "image/jpeg"
+    assert headers["Cache-Control"] == "no-store"
+    decoded = cv2.imdecode(np.frombuffer(body, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded.shape == image.shape
+    assert decoded[20, 80, 2] > 180 and decoded[-20, 80, 2] < 20
+    assert request(port, "GET", path, headers={"Host": "attacker.invalid"})[0] == 403
+
+    with lab.lock:
+        lab.capture.state = "exporting"
+    assert request(port, "GET", path)[0] == 503
+    with lab.lock:
+        lab.capture.state = "idle"
+        lab.running = False
+    assert request(port, "GET", path)[0] == 503
+
+
+def test_snapshot_copies_only_on_demand_and_rate_limits_encoding(tmp_path, monkeypatch):
+    lab = synthetic_lab(tmp_path)
+    image = rgb()
+    with lab.lock:
+        lab._refresh_snapshot(image, time.monotonic())
+        assert lab.snapshot_frame is None
+    assert lab.snapshot()[0] is None
+
+    calls = []
+    def encode(frame):
+        calls.append(frame)
+        return bytes([len(calls)])
+
+    monkeypatch.setattr(lab_web, "jpeg_bytes", encode)
+    with lab.lock:
+        now = lab.snapshot_requested_at
+        lab._refresh_snapshot(image, now)
+        first = lab.snapshot_frame
+        lab._refresh_snapshot(image, now + .39)
+        assert lab.snapshot_frame is first and first is not image
+        lab._refresh_snapshot(image, now + .41)
+        assert lab.snapshot_frame is not first
+    assert lab.snapshot() == (b"\x01", None)
+    assert lab.snapshot() == (b"\x01", None)
+    with lab.lock:
+        lab.snapshot_jpeg_at -= .41
+    assert lab.snapshot() == (b"\x02", None)
+    with lab.lock:
+        lab._refresh_snapshot(image, lab.snapshot_requested_at + 3)
+        assert lab.snapshot_frame is None and lab.snapshot_jpeg is None
+
+
 @pytest.mark.parametrize("body", [[], True, "null", '"settings"', "not-json", b"\xff"])
 def test_http_rejects_non_object_or_invalid_json(lab_server, body):
     lab, port = lab_server

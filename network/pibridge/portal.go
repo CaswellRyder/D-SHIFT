@@ -5,10 +5,13 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"time"
+
+	"dtr.local/link/protocol/snapshot"
 )
 
-// ListenPortal requires an explicit literal unicast address. The portal exposes
-// navigation only; commands remain on the laptop's loopback operator service.
+// ListenPortal requires an explicit literal unicast address for the portal.
 func ListenPortal(address string) (net.Listener, error) {
 	a, err := netip.ParseAddrPort(address)
 	if err != nil || a.Port() == 0 || a.Addr().IsUnspecified() || a.Addr().IsMulticast() {
@@ -17,10 +20,23 @@ func ListenPortal(address string) (net.Listener, error) {
 	return net.Listen("tcp", address)
 }
 
-// Portal never forwards traffic or executes commands. Its console link opens a
-// service on the device viewing the page, rather than exposing that service over
-// Wi-Fi. A laptop station must already be running on that device.
 func Portal(host string) http.Handler {
+	return portalHandler(host, nil)
+}
+
+// PortalWithCamera forwards only a read-only camera snapshot and executes no
+// commands. Its console link opens the laptop station on the viewing device.
+func PortalWithCamera(host string, source *Source) http.Handler {
+	sourceURL, err := url.Parse(source.URL)
+	if err != nil {
+		return Portal(host)
+	}
+	cameraURL := url.URL{Scheme: "http", Host: sourceURL.Host, Path: "/api/snapshot.jpg"}
+	camera := snapshot.Proxy(cameraURL.String(), &http.Transport{}, 2*time.Second, 300*time.Millisecond, 0)
+	return portalHandler(host, camera)
+}
+
+func portalHandler(host string, camera http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -46,6 +62,12 @@ func Portal(host string) http.Handler {
 			if r.Method == http.MethodGet {
 				w.Write([]byte(`{"role":"navigation_portal","commands":false}`))
 			}
+		case "/camera.jpg":
+			if camera == nil {
+				snapshot.Unavailable(w, r, "camera source unavailable")
+				return
+			}
+			camera.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}

@@ -347,6 +347,7 @@ func (s *Server) Handle(p protocol.Packet, source netip.AddrPort, now uint64) *p
 			compactTarget(t.Vision.Target)
 			compactTarget(t.Vision.Avoid)
 			t.Vision.FPS = compactVisionNumber(t.Vision.FPS)
+			t.Vision.AgeMS = compactAgeMS(t.Vision.AgeMS)
 			if t.Manual.Axes != nil {
 				axes := *t.Manual.Axes
 				for i, axis := range axes {
@@ -354,12 +355,27 @@ func (s *Server) Handle(p protocol.Packet, source netip.AddrPort, now uint64) *p
 				}
 				t.Manual.Axes = &axes
 			}
-			if t.ESPStatus != nil {
-				fault := strings.HasSuffix(t.ControllerStatus, ", input_reset_required=true")
-				t.ControllerStatus = "esp " + t.ESPStatus.Mode
-				if fault {
-					t.ControllerStatus += ", input_reset_required=true"
-				}
+			out = response(protocol.TelemetryReply, p, now, t)
+		}
+		if (out == nil || len(out.Payload) > protocol.MaxPayload) && t.ESPStatus != nil && t.ESPStatus.Diag != nil {
+			diag := *t.ESPStatus.Diag
+			if diag.GPR != nil {
+				diag.GPR = nil
+				t.ESPStatus.Diag = &diag
+				out = response(protocol.TelemetryReply, p, now, t)
+			}
+			if out == nil || len(out.Payload) > protocol.MaxPayload {
+				t.ESPStatus.Diag = nil
+				out = response(protocol.TelemetryReply, p, now, t)
+			}
+		}
+		if (out == nil || len(out.Payload) > protocol.MaxPayload) && t.Vision.Target != nil && t.Vision.Avoid != nil {
+			// Keep the detection selected by the current vision intent when
+			// both summaries still exceed the packet budget.
+			if t.Vision.Intent != nil && *t.Vision.Intent == "AVOID" {
+				t.Vision.Target = nil
+			} else {
+				t.Vision.Avoid = nil
 			}
 			out = response(protocol.TelemetryReply, p, now, t)
 		}
@@ -465,6 +481,15 @@ func compactTarget(target *protocol.Target) {
 	target.YawDeg = compactVisionNumber(target.YawDeg)
 	target.ElevM = compactVisionNumber(target.ElevM)
 	target.TravelM = compactVisionNumber(target.TravelM)
+	target.AgeMS = compactAgeMS(target.AgeMS)
+}
+
+func compactAgeMS(age *float64) *float64 {
+	if age == nil {
+		return nil
+	}
+	rounded := math.Ceil(*age)
+	return &rounded
 }
 
 func compactVisionNumber(value *float64) *float64 {

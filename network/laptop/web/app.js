@@ -1,20 +1,33 @@
 import {ManualStream} from './manual.js';
 import {KEYMAP, STEP_OPTIONS, axesFor, keyForEvent, modeView, shouldSwallowSpace, espOf} from './mode.js';
 import {MissionTracker, SpatialGridView, targetStyle} from './spatial.js';
+import {deriveStatus} from './status.js';
+import {MOTORS, MotorBench, spinVerdict, pulseUs, LinkTest, linkTestSummary, ImuCheck, imuBlock} from './bench.js';
+
 const $=id=>document.getElementById(id);
 const motionButtons=[...document.querySelectorAll('.motion')];
+const spinButtons=[...document.querySelectorAll('.spin')];
+const tabs=[...document.querySelectorAll('[role=tab]')];
 let fresh=false,inhibited=true,enabled=false,paused=true,estopped=true,lastState=null,lastStateAt=0,inputGeneration='';
+let stationOk=true,stationError='',polled=false,status=null;
 // Operator mode request not yet confirmed by Pi/ESP32 state ('manual' | 'auto' | null).
 let localRequested=null,localRequestedAt=0,takeoverReady=false;
-let step=STEP_OPTIONS[0],activeStep=STEP_OPTIONS[0],deadmanSource=null,fanHeld=null,fanSource=null;
+let step=STEP_OPTIONS[0],activeStep=STEP_OPTIONS[0],deadmanSource=null,deadmanSince=0,fanHeld=null,fanSource=null;
 let pollTimer=null,pollSeq=0,stateAbort=null,capturesTimer=null,capturesInFlight=false,capturesConfigured=true,lastRemoteKey='',lastLocalKey='';
 let currentLabPhase='balloon',currentGoalColor=null,goalPending=null,goalPendingAt=0;
+let currentTab='check',noteNextReceipt=false;
 const tracker=new MissionTracker();
 const spatialView=new SpatialGridView($('spatial-canvas'));
+const bench=new MotorBench(),linkTest=new LinkTest(),imuCheck=new ImuCheck();
 let lastEventSig='';
 const telemetryNodes=new Map();
 const held=new Map(); // motion token -> owning source (pointer id or 'key:<token from e.code>')
 const text=(id,value)=>{const el=$(id);if(el&&el.textContent!==value)el.textContent=value;};
+const setData=(el,key,value)=>{const v=String(value);if(el&&el.dataset[key]!==v)el.dataset[key]=v;};
+const setVar=(el,name,value)=>el?.style?.setProperty?.(name,String(value));
+const setHidden=(el,hidden)=>{if(el&&el.hidden!==hidden)el.hidden=hidden;};
+const setDisabled=(el,disabled)=>{if(el&&el.disabled!==disabled)el.disabled=disabled;};
+function setAttr(el,name,val){if(!el)return;const s=String(val);if(typeof el.getAttribute!=='function'||el.getAttribute(name)!==s)el.setAttribute(name,s);}
 function needsGeneration(path,payload){return (path==='/api/manual'&&payload.hold)||path==='/api/estop/reset'||path==='/api/resume'||(path==='/api/mode'&&payload.mode==='auto');}
 function timeoutSignal(timeoutMs,signal){
  const t=typeof AbortSignal==='function'&&typeof AbortSignal.timeout==='function'?AbortSignal.timeout(timeoutMs):null;
@@ -28,8 +41,14 @@ async function request(path,payload,opts={}){
  if(!response.ok)throw Error((await response.text()).slice(0,240)||`HTTP ${response.status}`);
  return response.json();
 }
-const stream=new ManualStream(request,value=>text('receipt',value),()=>{if(localRequested==='auto')localRequested=null;disable(false);},()=>renderButtons());
-const heldCount=()=>held.size+(deadmanSource!==null?1:0);
+// The motor test and the Fly controls share one held /api/manual stream.
+const stream=new ManualStream(request,
+ value=>{text('receipt',value);if(noteNextReceipt){noteNextReceipt=false;bench.note=value;renderButtons();}},
+ ()=>{if(bench.active)noteNextReceipt=true;if(localRequested==='auto')localRequested=null;disable(false);},
+ ()=>renderButtons());
+// Keyboard / Fly-tab input only. The motor test is tracked separately.
+const keyboardHeld=()=>held.size+(deadmanSource!==null?1:0);
+const heldCount=()=>keyboardHeld()+(bench.active?1:0);
 // A manual hold or its queued release is still on the wire: Auto would discard it.
 const streamBusy=()=>stream.busy||stream.releasePending;
 // Either latch counts: the Pi's E-stop request or the ESP32's own report (controller-only E-stop).
@@ -40,15 +59,26 @@ function refreshStateNow(){if(pollTimer!==null){clearTimeout(pollTimer);pollTime
 // HTTP 200 with a REJECTED/BUSY receipt: the request is over, stop waiting for it.
 function modeResult(mode){return result=>{const status=result?.receipt?.status;if((status==='REJECTED'||status==='BUSY')&&localRequested===mode){localRequested=null;if(mode==='manual')takeoverReady=false;}renderButtons();refreshStateNow();};}
 
+function computeStatus(){
+ const now=Date.now();
+ const neutralDeadman=deadmanSource!==null&&held.size===0&&fanHeld===null;
+ // At least 1 ms so the lights show "Arming" from the first frame of a hold.
+ const armLocalMs=bench.arm?Math.max(1,now-bench.arm.since):neutralDeadman?Math.max(1,now-deadmanSince):0;
+ const s=lastState?(fresh?lastState:{...lastState,connected:false}):null;
+ status=deriveStatus(stationOk?s:null,{stationOk,stationError,keyboardOn:enabled,benchReady:bench.confirmed,view:view(),armLocalMs});
+ return status;
+}
+const benchCtx=st=>({status:st,autoish:view().autoish,inputBusy:keyboardHeld()>0});
+
 function clearActive(){
- held.clear();deadmanSource=null;fanHeld=null;fanSource=null;
+ held.clear();deadmanSource=null;fanHeld=null;fanSource=null;bench.cancel();
  motionButtons.forEach(b=>b.classList.remove('active'));
  $('deadman').classList.remove('active');
  $('fan-suction').classList.remove('active');
  $('fan-blow').classList.remove('active');
 }
-function disable(release=true){const wasActive=enabled||deadmanSource!==null||stream.axes!==null;enabled=false;stream.axes=null;$('enable').checked=false;clearActive();if(release&&wasActive)stream.release();renderButtons();}
-const canFly=()=>enabled&&fresh&&!inhibited&&!view().autoish;
+function disable(release=true){const wasActive=enabled||deadmanSource!==null||stream.axes!==null||bench.active;enabled=false;stream.axes=null;$('enable').checked=false;clearActive();if(release&&wasActive)stream.release();renderButtons();}
+const canFly=()=>enabled&&fresh&&!inhibited&&!view().autoish&&!bench.active&&currentTab==='fly';
 function sendHold(){
  if(deadmanSource===null)return;
  const axes=axesFor(held.keys(),activeStep),neutral=Object.values(axes).every(v=>v===0)&&fanHeld===null;
@@ -71,7 +101,7 @@ function stopFan(mode,source){
 }
 function startDeadman(source){
  if(!canFly()||deadmanSource!==null)return;
- deadmanSource=source;$('deadman').classList.toggle('active',true);
+ deadmanSource=source;deadmanSince=Date.now();$('deadman').classList.toggle('active',true);
  sendHold();renderButtons();
 }
 function stopDeadman(source){
@@ -90,19 +120,41 @@ function releaseKey(key,source){
 }
 // Safety-class: bypasses any pending hold, clears local input, keeps console ready.
 function takeover(){
+ if(currentTab!=='fly')selectTab('fly'); // keyboard control lives on the Fly tab
  requestMode('manual');takeoverReady=true;
  clearActive();stream.axes=null;
  enabled=fresh&&!inhibited;$('enable').checked=enabled;
  stream.stop('/api/mode',{mode:'manual'},modeResult('manual'));
  renderButtons();
 }
+
+// ---------- motor test (Test tab) ----------
+function benchSend(){const p=bench.payload();if(p){stream.hold(p);stream.tick();}}
+function benchStartArm(source){
+ const st=computeStatus();
+ if(!bench.startArm(source,Date.now(),benchCtx(st))){renderButtons();return false;}
+ benchSend();renderButtons();return true;
+}
+function benchStopArm(source){if(bench.stopArm(source))stream.release();renderButtons();}
+function benchStartSpin(ch,dir,source){
+ const st=computeStatus();
+ if(!bench.startSpin(ch,dir,source,Date.now(),benchCtx(st))){renderButtons();return false;}
+ benchSend();renderButtons();return true;
+}
+function benchStopSpin(source){if(bench.stopSpin(source))stream.release();renderButtons();}
+function benchTarget(t){
+ if(!t)return null;
+ if(t.id==='bench-arm')return {kind:'arm'};
+ if(t.classList?.contains?.('spin'))return {kind:'spin',ch:Number(t.dataset.ch),dir:Number(t.dataset.dir)};
+ return null;
+}
+
 function renderPad(v=view()){
  if(v.autoish){text('pad-center','Press Space or Take Over to fly manually');return;}
- if(deadmanSource===null){text('pad-center',`Hold deadman to fly · ${Math.round(step*100)}% step`);return;}
+ if(deadmanSource===null){text('pad-center',`Hold Space to fly · ${Math.round(step*100)}% per key`);return;}
  const a=axesFor(held.keys(),activeStep),f=x=>`${x>0?'+':''}${Math.round(x*100)}`;
  text('pad-center',`F ${f(a.forward)} · R ${f(a.right)} · U ${f(a.up)} · Yaw ${f(a.yaw)}${fanHeld?' · Fan '+fanHeld.toUpperCase():''}`);
 }
-function setAttr(el,name,val){const s=String(val);if(typeof el.getAttribute!=='function'||el.getAttribute(name)!==s)el.setAttribute(name,s);}
 function syncGoal(goal,phase){
  if(phase==='balloon'||phase==='goal')currentLabPhase=phase;
  if(goal==='yellow'||goal==='orange'){
@@ -143,9 +195,42 @@ async function selectGoalColor(color){
   text('capture-status','Capture request failed: '+e.message);
  }
 }
+
+// ---------- status: lights, next step, cards, flight state ----------
+const LEVEL_WORD={ok:'OK',warn:'Check',bad:'Problem',off:'Unknown',live:'Armed'};
+const NEXT_LABEL={reload:'Reload page','reset-estop':'Reset E-stop',resume:'Resume',keyboard:'Open Fly controls'};
+const canResume=()=>fresh&&paused&&!anyEstop();
+const canReset=()=>fresh&&anyEstop();
+function renderStatus(st){
+ for(const [k,l] of Object.entries(st.lights)){setData($('light-'+k),'level',l.level);text(`light-${k}-word`,l.word);}
+ setData($('next'),'level',st.next.level);
+ text('next-title',st.next.title);text('next-detail',st.next.detail);text('next-warn',st.warnings.join(' '));
+ const act=$('next-action'),a=st.next.action;
+ setHidden(act,!a);
+ if(a){text('next-action',NEXT_LABEL[a]||a);setDisabled(act,a==='resume'?!canResume():a==='reset-estop'?!canReset():false);}
+ for(const [k,c] of Object.entries(st.cards)){
+  setData($('card-'+k),'level',c.level);text(`card-${k}-lvl`,LEVEL_WORD[c.level]||'Unknown');text(`card-${k}-state`,c.state);
+  setHidden($(`card-${k}-help`),!c.means&&!c.fix);text(`card-${k}-means`,c.means);text(`card-${k}-fix`,c.fix);
+  renderList(`card-${k}-details`,c.details);
+ }
+ setData($('flight-state'),'level',st.flight.level);text('flight-title',st.flight.title);text('flight-sub',st.flight.sub);
+ const order=['resume','arm','fly'],cur=order.indexOf(st.rail);
+ order.forEach((r,i)=>setData($('rail-'+r),'state',i<cur?'done':i===cur?'current':'todo'));
+ text('cam-vision',`Vision: ${st.cards.camera.state}`);
+}
+function renderFlyHelp(st,v){
+ const estop=anyEstop(v);
+ text('resume-why',!fresh?'No signal from the drone.':estop?'E-stop is on. Press Reset E-stop first.':'');
+ text('arm-why',st.rail==='arm'?st.manualBlock:'');
+ text('enable-state',enabled?'On':'Off');setData($('enable-state'),'on',enabled);
+ text('enable-why',enabled?'':!fresh?'No signal from the drone.':estop?'E-stop is on. Reset it, then Resume.':inhibited?'Paused. Press Resume first.':v.autoish?'Autonomous is flying. Press Take over first.':bench.active?'A motor test is running.':'');
+ text('pad-why',fresh&&!enabled&&!v.autoish?'Turn on Keyboard control above to use these buttons.':'');
+}
+
 function renderButtons(){
  const v=view(),blocked=!enabled||!fresh||inhibited||v.autoish;
- $('enable').disabled=!fresh||inhibited||v.autoish;
+ const st=computeStatus();
+ $('enable').disabled=!fresh||inhibited||v.autoish||bench.active;
  $('deadman').disabled=blocked;
  const motionBlocked=blocked||deadmanSource===null;
  motionButtons.forEach(b=>{if(b.disabled!==motionBlocked)b.disabled=motionBlocked;});
@@ -158,17 +243,217 @@ function renderButtons(){
  $('disarm').disabled=false;$('pause').disabled=false;$('estop').disabled=false;
  const manual=$('mode-manual'),auto=$('mode-auto');
  manual.disabled=false;if(manual.textContent!==v.manualLabel)manual.textContent=v.manualLabel;manual.classList.toggle('urgent',v.takeoverUrgent);setAttr(manual,'aria-pressed',v.mode==='manual'&&!v.autoish);
- auto.disabled=!v.autoEnabled;if(auto.textContent!==v.autoLabel)auto.textContent=v.autoLabel;setAttr(auto,'aria-pressed',v.mode==='auto');
- const badge=$('mode-badge');if(badge.textContent!==v.modeText)badge.textContent=v.modeText;if(badge.dataset.mode!==v.mode)badge.dataset.mode=v.mode;
- const esp=$('esp-badge');if(esp.textContent!==v.espText)esp.textContent=v.espText;if(esp.dataset.state!==v.espState)esp.dataset.state=v.espState;
- const pill=$('bench-pill');if(pill.textContent!==v.headerText)pill.textContent=v.headerText;if(pill.dataset.state!==v.headerState)pill.dataset.state=v.headerState;
- text('mode-hint',v.pendingHint||(v.autoConfirmed?'Autonomous in control. Press Space or Take Over to fly manually.':v.autoish?'Autonomous requested · waiting for confirmation. Press Space or Take Over to fly manually.':v.autoReason&&v.autoReason!=='Autonomous active'?`Autonomous unavailable: ${v.autoReason}.`:'Autonomous ready.'));
+ auto.disabled=!v.autoEnabled||Boolean(st.autoBlock);if(auto.textContent!==v.autoLabel)auto.textContent=v.autoLabel;setAttr(auto,'aria-pressed',v.mode==='auto');
+ setData($('flight-title'),'mode',v.mode);
+ const modeHint=v.pendingHint||(v.autoConfirmed?'Autonomous in control. Press Space or Take Over to fly manually.':v.autoish?'Autonomous requested · waiting for confirmation. Press Space or Take Over to fly manually.':v.autoReason&&v.autoReason!=='Autonomous active'?`Autonomous unavailable: ${v.autoReason}.`:st.autoBlock?`Autonomous unavailable: ${st.autoBlock}`:'Autonomous ready.');
+ text('mode-hint',modeHint);
+ // Amber only when something blocks or is pending; plain text when Autonomous is ready or flying.
+ const calm=modeHint==='Autonomous ready.'||v.autoConfirmed;$('mode-hint').classList.toggle('why',!calm);$('mode-hint').classList.toggle('hint',calm);
  const padMode=v.autoish?'auto':'manual';if($('pad').dataset.mode!==padMode)$('pad').dataset.mode=padMode;
  renderGoal();
  renderPad(v);
+ if(polled)renderStatus(st);
+ renderFlyHelp(st,v);
+ renderBench(st);
+ renderImu(st);
+ renderLinkTest();
 }
 
-$('enable').addEventListener('change',()=>{enabled=$('enable').checked&&fresh&&!inhibited&&!view().autoish;if(!enabled)disable();renderButtons();});
+// ---------- motor test rendering ----------
+function renderBench(st){
+ const now=Date.now(),ctx=benchCtx(st);
+ const confirmed=bench.confirmed,armed=st.armed===true,block=st.manualBlock;
+ setData($('mt-s1'),'state',confirmed?'done':'current');
+ setData($('mt-s2'),'state',!confirmed?'todo':block?'current':'done');
+ setData($('mt-s3'),'state',armed?'done':confirmed&&!block?'current':'todo');
+ setData($('mt-s4'),'state',bench.spun.size===MOTORS.length?'done':armed&&confirmed?'current':'todo');
+ if($('bench-confirm').checked!==confirmed)$('bench-confirm').checked=confirmed;
+ setDisabled($('bench-resume'),!canResume());
+ text('bench-resume-why',confirmed?block:'');
+ // Never disable a button while it is held, or its pointerup could be lost.
+ const armBtn=$('bench-arm');
+ setDisabled(armBtn,!bench.arm&&Boolean(bench.armBlock(ctx)));
+ armBtn.classList.toggle('active',Boolean(bench.arm));
+ text('bench-arm',armed?'Armed':bench.arm?'Keep holding…':'Hold to arm (2 s)');
+ // The blocker is shown once, at step 2; later steps only add their own reasons.
+ text('bench-arm-why',confirmed&&!armed&&!block?bench.armBlock(ctx):'');
+ const ring=$('bench-ring'),pct=Math.round(bench.armProgress(now,st)*100);
+ if(ring){if(ring.value!==pct)ring.value=pct;setVar(ring,'--value',pct);ring.classList.toggle('done',armed);}
+ text('bench-ring-text',armed?'✓':`${pct}%`);
+ const d=st.diagUsable?st.diag:null,esc=d?.esc==='1d'?'1d':'3d';
+ for(const m of MOTORS){
+  const raw=d&&Array.isArray(d.m)?Number(d.m[m.ch]):null,out=Number.isFinite(raw)?raw:null;
+  const sign=out==null?0:Math.sign(out),active=bench.spin?.ch===m.ch;
+  const bar=$(`motor-${m.ch}-bar`);setData(bar,'sign',sign);setVar(bar,'--v',out==null?0:Math.min(1,Math.abs(out)/1000));
+  text(`motor-${m.ch}-out`,out==null?(!st.espConnected?'No board':st.diagState==='old'?'Firmware too old':'No data')
+   :out===0?`Stopped · ${pulseUs(0,esc)} µs`:`${Math.round(Math.abs(out)/10)}% ${out>0?m.pos.toLowerCase():m.neg.toLowerCase()} · ${pulseUs(out,esc)} µs`);
+  setData($(`motor-${m.ch}`),'active',active);
+  const fan=$(`fan-${m.ch}`);setAttr(fan,'data-out',sign);setAttr(fan,'data-active',active);
+ }
+ for(const b of spinButtons){
+  const ch=Number(b.dataset.ch),dir=Number(b.dataset.dir),mine=bench.spin?.ch===ch&&bench.spin.dir===dir;
+  setDisabled(b,!mine&&(bench.active||Boolean(bench.spinBlock(ctx,ch,dir))));
+  b.classList.toggle('active',mine);
+ }
+ for(const box of document.querySelectorAll('.spun')){const on=bench.spun.has(Number(box.dataset.ch));if(box.checked!==on)box.checked=on;}
+ text('bench-spin-why',bench.note||(confirmed&&!bench.active&&!block?bench.spinBlock(ctx,0,1):''));
+ const verdict=bench.spin?spinVerdict(bench.spin,st,now)
+  :bench.arm?{level:'warn',text:'Arming… keep holding.'}
+  :armed&&confirmed?{level:'ok',text:'Armed. Hold a fan button to test it.'}
+  :{level:'off',text:'Hold a fan button to see what the ESP32 sends.'};
+ setData($('bench-verdict'),'level',verdict.level);text('bench-verdict',verdict.text);
+}
+
+// ---------- IMU turn check ----------
+function imuReading(st){
+ const d=st?.diagUsable?st.diag:null;
+ return d&&d.imu_ok===true&&Array.isArray(d.gpr)?d.gpr.map(Number):null;
+}
+function renderImu(st){
+ const gpr=imuReading(st),gz=gpr?gpr[0]:null,block=imuBlock(st);
+ if(block&&(imuCheck.step==='right'||imuCheck.step==='left'))imuCheck.reset();
+ setVar($('imu-needle'),'--a',gz==null?0:Math.max(-80,Math.min(80,gz*80/60)).toFixed(1));
+ text('imu-gz',gz==null?'—':`${gz.toFixed(1)} °/s${gz>2?' right':gz<-2?' left':''}`);
+ text('imu-pitch',gpr?`${gpr[1].toFixed(1)} °`:'—');
+ text('imu-roll',gpr?`${gpr[2].toFixed(1)} °`:'—');
+ text('imu-prompt',imuCheck.prompt());setData($('imu-prompt'),'step',imuCheck.step);
+ text('imu-note',imuCheck.note||block);
+ setDisabled($('imu-start'),Boolean(block));
+ text('imu-start',imuCheck.step==='idle'?'Start turn check':'Start again');
+}
+
+// ---------- link test ----------
+function renderLinkTest(){
+ const p=$('linktest-progress'),v=linkTest.progress(Date.now());
+ if(p&&p.value!==v)p.value=v;
+ setDisabled($('linktest-run'),linkTest.running);
+ text('linktest-run',linkTest.running?'Testing…':linkTest.result?'Run again':'Run link test');
+ const sum=linkTest.running?{level:'off',text:'Watching the link for 5 seconds…'}:linkTestSummary(linkTest.result);
+ setData($('linktest-summary'),'level',sum.level);text('linktest-summary',sum.text);
+}
+function renderLinkRows(rows){
+ const nodes=(rows||[]).map(r=>{
+  const li=document.createElement('li');li.className='checkrow';li.dataset.level=r.pass===true?'ok':r.pass===false?'bad':'off';
+  const lbl=document.createElement('span');lbl.className='lbl';lbl.textContent=r.label;
+  const val=document.createElement('span');val.className='val';val.textContent=r.pass===null?`Not available: ${r.note}`:r.value;
+  li.append(lbl,val);
+  if(r.pass!==null){const note=document.createElement('span');note.className='note';note.textContent=r.note;li.append(note);}
+  return li;
+ });
+ $('linktest-rows').replaceChildren(...nodes);
+}
+function finishLinkTest(){renderLinkRows(linkTest.finish());renderLinkTest();}
+$('linktest-run').onclick=()=>{if(linkTest.running)return;linkTest.start(Date.now());$('linktest-rows').replaceChildren();renderLinkTest();};
+
+// ---------- camera test ----------
+const camImg=$('cam-img');
+let camLive=false,camBusy=false,camTimer=null,camAt=0,camSeq=0,camOk=false,camWake=0;
+// The Pi keeps frames only while someone is asking, so the first request after a
+// pause usually finds none yet. Retry quietly for about three seconds.
+const CAM_WAKE_TRIES=6;
+const camWaiting=detail=>/waiting for a camera frame/i.test(detail);
+// Plain words for the reasons the laptop and Pi give.
+function camWords(detail){
+ const d=String(detail||'');
+ if(camWaiting(d))return 'the Pi camera has not sent a frame yet';
+ if(/upstream request failed/i.test(d))return 'the Pi camera service is not answering';
+ if(/HTTP 404/.test(d))return 'the Pi software is too old to send pictures. Install the current Pi bundle';
+ if(/camera loop stopped/i.test(d))return 'the Pi camera program has stopped';
+ if(/export in progress/i.test(d))return 'the Pi is saving a capture. Try again in a moment';
+ return d||'the image could not be shown';
+}
+const camNote=(level,msg)=>{setData($('cam-status'),'level',level);text('cam-status',msg);};
+function camRequest(){
+ if(camBusy)return;
+ camBusy=true;camAt=Date.now();camSeq++;
+ setData($('cam-view'),'state','loading');
+ camImg.src=`/api/camera.jpg?t=${camAt}`;
+}
+function stopCamTimer(){if(camTimer!==null){clearTimeout(camTimer);camTimer=null;}}
+function scheduleCam(delay,wake=false){
+ stopCamTimer();
+ if((camLive||wake)&&currentTab==='test'&&!document.hidden)camTimer=setTimeout(()=>{camTimer=null;camRequest();},delay);
+}
+function setCamLive(on){
+ if(camLive===on)return;
+ camLive=on;setAttr($('cam-live'),'aria-pressed',on);
+ if(on){camWake=0;camNote('off','Live view on: a new picture about twice a second.');camRequest();}
+ else{stopCamTimer();camNote('off','Live view off.');}
+}
+camImg.addEventListener('load',()=>{
+ camBusy=false;camOk=true;camWake=0;setHidden(camImg,false);setHidden($('cam-empty'),true);setData($('cam-view'),'state','ok');
+ camNote('ok',camLive?'Live view on: a new picture about twice a second.':`Picture taken at ${new Date().toLocaleTimeString()} (${Date.now()-camAt} ms).`);
+ scheduleCam(500);
+});
+camImg.addEventListener('error',async()=>{
+ const seq=camSeq;
+ camBusy=false;camOk=false;
+ let detail='',ready=false;
+ try{const r=await fetch(`/api/camera.jpg?t=${Date.now()}`,{cache:'no-store'});if(r.ok)ready=true;else{const j=await r.json().catch(()=>null);detail=j?.detail||`HTTP ${r.status}`;}}catch(e){detail=e.message;}
+ if(seq!==camSeq)return; // A newer request owns the view now.
+ if((ready||camWaiting(detail))&&camWake<CAM_WAKE_TRIES){camWake++;camNote('off','Waking the camera…');scheduleCam(500,true);return;}
+ camWake=0;setData($('cam-view'),'state','error');
+ camNote('bad',`No picture: ${camWords(detail)}. See the Camera card on the Check tab.`);
+ scheduleCam(2000);
+});
+$('cam-snap').onclick=()=>{setCamLive(false);stopCamTimer();camWake=0;camRequest();};
+$('cam-live').onclick=()=>setCamLive(!camLive);
+
+// ---------- tabs: selection on activation; focusgroup with a roving-tabindex fallback ----------
+const TAB_KEY='dtr-console-tab';
+const hasFocusgroup=typeof HTMLElement!=='undefined'&&Object.hasOwn(HTMLElement.prototype,'focusGroup');
+const syncTabIndex=()=>{if(!hasFocusgroup)tabs.forEach(t=>{t.tabIndex=t.getAttribute('aria-selected')==='true'?0:-1;});};
+function selectTab(name,{save=true}={}){
+ const tab=$('tab-'+name);if(!tab)return;
+ const prev=currentTab;currentTab=name;
+ for(const t of tabs){
+  const on=t===tab,panel=$('panel-'+t.id.slice(4));
+  setAttr(t,'aria-selected',on);t.toggleAttribute?.('focusgroupstart',on);
+  if(on)panel?.removeAttribute?.('hidden');else if(panel&&panel.getAttribute('hidden')!=='until-found')panel.setAttribute('hidden','until-found');
+ }
+ syncTabIndex();
+ if(save){try{localStorage.setItem(TAB_KEY,name);}catch{}}
+ tab.scrollIntoView?.({block:'nearest',inline:'nearest',container:'nearest'});
+ // Leaving the Test tab stops any motor test and the camera feed.
+ if(prev==='test'&&name!=='test'){if(bench.cancel())stream.release();setCamLive(false);stopCamTimer();}
+ // Leaving the Fly tab lets go of any held keys and turns keyboard control off.
+ if(prev==='fly'&&name!=='fly'){takeoverReady=false;if(enabled||keyboardHeld())disable();}
+ renderButtons();
+}
+for(const t of tabs){
+ const name=t.id.slice(4);
+ t.addEventListener('click',()=>selectTab(name));
+ $('panel-'+name)?.addEventListener('beforematch',()=>selectTab(name));
+}
+if(!hasFocusgroup){
+ const list=$('tablist');
+ list?.addEventListener('keydown',e=>{
+  const i=tabs.indexOf(e.target);if(i<0)return;
+  const j=e.key==='ArrowRight'?(i+1)%tabs.length:e.key==='ArrowLeft'?(i-1+tabs.length)%tabs.length:e.key==='Home'?0:e.key==='End'?tabs.length-1:null;
+  if(j===null)return;
+  e.preventDefault();tabs.forEach((t,k)=>{t.tabIndex=k===j?0:-1;});tabs[j].focus();
+ });
+ // Tabbing back into the list lands on the selected tab (nomemory).
+ list?.addEventListener('focusout',e=>{if(!list.contains?.(e.relatedTarget))syncTabIndex();});
+ syncTabIndex();
+}
+for(const light of document.querySelectorAll('.light')){
+ light.addEventListener('click',()=>{
+  selectTab('check');
+  const card=$('card-'+light.dataset.card);if(!card)return;
+  card.focus?.();card.classList.add('flash');setTimeout(()=>card.classList.remove('flash'),1600);
+ });
+}
+$('next-action').onclick=()=>{
+ const a=status?.next?.action;
+ if(a==='reload')globalThis.location?.reload();
+ else if(a==='reset-estop')resetEstop();
+ else if(a==='resume')resume();
+ else if(a==='keyboard'){selectTab('fly');$('enable').focus?.();}
+};
+
+// ---------- input wiring ----------
+$('enable').addEventListener('change',()=>{enabled=$('enable').checked&&fresh&&!inhibited&&!view().autoish&&!bench.active&&currentTab==='fly';if(!enabled)disable();renderButtons();});
 $('step').addEventListener('change',e=>{const value=Number(e.target.value);if(STEP_OPTIONS.includes(value))step=value;renderPad();});
 const deadman=$('deadman');
 deadman.addEventListener('pointerdown',e=>{e.preventDefault();if(deadmanSource!==null)return;deadman.setPointerCapture(e.pointerId);startDeadman(e.pointerId);});
@@ -183,18 +468,44 @@ for(const [id,mode] of [['fan-suction','suction'],['fan-blow','blow']]){
  btn.addEventListener('pointerdown',e=>{e.preventDefault();btn.setPointerCapture(e.pointerId);startFan(mode,e.pointerId);});
  for(const event of ['pointerup','pointercancel','lostpointercapture'])btn.addEventListener(event,e=>stopFan(mode,e.pointerId));
 }
+// Motor test hold buttons: capture the pointer only after the hold really started.
+const armButton=$('bench-arm');
+// If capture fails the release could be missed, so let go of the hold at once.
+const capture=(el,e,stop)=>{try{el.setPointerCapture(e.pointerId);}catch{stop(e.pointerId);}};
+armButton.addEventListener('pointerdown',e=>{e.preventDefault();if(bench.active)return;if(benchStartArm(e.pointerId))capture(armButton,e,benchStopArm);});
+for(const event of ['pointerup','pointercancel','lostpointercapture'])armButton.addEventListener(event,e=>benchStopArm(e.pointerId));
+for(const b of spinButtons){
+ const ch=Number(b.dataset.ch),dir=Number(b.dataset.dir);
+ b.addEventListener('pointerdown',e=>{e.preventDefault();if(bench.active)return;if(benchStartSpin(ch,dir,e.pointerId))capture(b,e,benchStopSpin);});
+ for(const event of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(event,e=>benchStopSpin(e.pointerId));
+}
+$('bench-confirm').addEventListener('change',()=>{if(bench.setConfirmed($('bench-confirm').checked))stream.release();renderButtons();});
+$('bench-power').addEventListener('change',e=>{bench.setPower(Number(e.target.value));});
+for(const box of document.querySelectorAll('.spun'))box.addEventListener('change',()=>{bench.markSpun(Number(box.dataset.ch),box.checked);renderButtons();});
+$('bench-resume').onclick=()=>resume();
+$('bench-disarm').onclick=()=>safety('/api/disarm');
+$('imu-start').onclick=()=>{if(!imuBlock(computeStatus())){imuCheck.start();renderButtons();}};
+
 const isSpace=e=>e.code==='Space'||e.key===' ';
+// Space on one of these presses it at once, even while flying: stopping wins.
+const STOP_IDS=new Set(['estop','pause','disarm','bench-disarm']);
+let spaceSwallowed=false;
 const fanKeyForEvent=e=>e?.code==='KeyZ'?'suction':e?.code==='KeyX'?'blow':null;
 document.addEventListener('keydown',e=>{
  if(e.key==='Escape'){e.preventDefault();if(!e.repeat)pause();return;}
  if(e.ctrlKey||e.altKey||e.metaKey)return;
  if(!shouldSwallowSpace(e.target))return; // typing in a text field
  if(isSpace(e)){
-  // Let Space toggle the Enable checkbox natively until controls are enabled.
-  if(e.target===$('enable')&&!enabled&&!view().autoish)return;
-  e.preventDefault(); // never activates a focused button
+  if(STOP_IDS.has(e.target?.id)){e.preventDefault();spaceSwallowed=true;if(!e.repeat&&!e.target.disabled)e.target.click();return;}
+  if(view().autoish){e.preventDefault();spaceSwallowed=true;if(!e.repeat)takeover();return;}
+  // Space on a focused motor-test button holds that button.
+  const hb=!enabled&&benchTarget(e.target);
+  if(hb){e.preventDefault();spaceSwallowed=true;if(!e.repeat&&!bench.active){if(hb.kind==='arm')benchStartArm('key:space');else benchStartSpin(hb.ch,hb.dir,'key:space');}return;}
+  // Until keyboard control is on, Space works as usual on tabs, switches and buttons.
+  if(!enabled)return;
+  e.preventDefault();spaceSwallowed=true; // Space is the deadman: it never activates a focused button
   if(e.repeat)return;
-  if(view().autoish)takeover();else startDeadman('keyboard');
+  startDeadman('keyboard');
   return;
  }
  const fmode=fanKeyForEvent(e);
@@ -205,28 +516,43 @@ document.addEventListener('keydown',e=>{
  if(enabled){e.preventDefault();if(!e.repeat)press(key,'key:'+key);}
 });
 document.addEventListener('keyup',e=>{
- if(isSpace(e)){if(shouldSwallowSpace(e.target))e.preventDefault();stopDeadman('keyboard');return;}
+ if(isSpace(e)){if(spaceSwallowed)e.preventDefault();spaceSwallowed=false;stopDeadman('keyboard');benchStopArm('key:space');benchStopSpin('key:space');return;}
  const fmode=fanKeyForEvent(e);
  if(fmode){stopFan(fmode,'key:'+fmode);return;}
  const key=keyForEvent(e); // physical key: Option/Shift variants still release
  if(key)releaseKey(key,'key:'+key);
 });
-window.addEventListener('blur',()=>disable());document.addEventListener('visibilitychange',()=>{if(document.hidden){disable();if(capturesTimer!==null){clearTimeout(capturesTimer);capturesTimer=null;}}else if(capturesConfigured&&capturesTimer===null){captures();}});window.addEventListener('pagehide',()=>disable());
+window.addEventListener('blur',()=>disable());
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden){disable();setCamLive(false);if(capturesTimer!==null){clearTimeout(capturesTimer);capturesTimer=null;}}
+ else if(capturesConfigured&&capturesTimer===null){captures();}
+});
+window.addEventListener('pagehide',()=>{
+ // Owed while input is held, a hold is in flight, or a release is still queued
+ // (for example by the visibilitychange that came just before this event).
+ const owed=enabled||deadmanSource!==null||stream.axes!==null||bench.active||stream.busy||stream.releasePending;
+ disable();
+ // The queued release may never leave a page that is unloading, so send one that outlives it.
+ if(owed)try{fetch('/api/manual',{method:'POST',keepalive:true,cache:'no-store',headers:{'Content-Type':'application/json','X-DTR-Request':'1'},body:JSON.stringify({forward:0,right:0,up:0,yaw:0,hold:false})});}catch{}
+});
 function safety(path){localRequested=null;takeoverReady=false;disable(false);text('receipt','Pending Pi receipt; local input cleared.');stream.stop(path,{},()=>refreshStateNow());}
 function pause(){paused=true;inhibited=true;safety('/api/pause');}
+function resume(){if(fresh&&paused&&!anyEstop())safety('/api/resume');}
+function resetEstop(){if(fresh&&anyEstop())safety('/api/estop/reset');}
 $('pause').onclick=pause;
-$('resume').onclick=()=>{if(fresh&&paused&&!anyEstop())safety('/api/resume');};
+$('resume').onclick=resume;
 $('estop').onclick=()=>{paused=true;estopped=true;inhibited=true;safety('/api/estop');};
-$('reset-estop').onclick=()=>{if(fresh&&anyEstop())safety('/api/estop/reset');};
+$('reset-estop').onclick=resetEstop;
 $('disarm').onclick=()=>safety('/api/disarm');
 $('mode-manual').onclick=()=>takeover();
 $('mode-auto').onclick=()=>{
  // autoEnabled is false while input is held or a release is still queued.
- const v=view();if(!v.autoEnabled||streamBusy())return;
+ const v=view();if(!v.autoEnabled||streamBusy()||computeStatus().autoBlock)return;
  requestMode('auto');takeoverReady=false;clearActive();stream.axes=null;
  stream.stop('/api/mode',{mode:'auto'},modeResult('auto'));renderButtons();
 };
 
+// ---------- engineering details + map ----------
 function display(value,unit=''){
  if(value===null||value===undefined)return 'Unavailable';
  const digits=unit===' ms'||unit===' errors'?0:(unit===' fps'||unit===' °C'||unit===' °'?1:unit===' V'?2:3);
@@ -242,11 +568,12 @@ function ackText(esp){
 }
 function row(label,value){const d=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;d.append(dt,dd);return d;}
 function renderList(id,pairs){
+ const el=$(id);if(!el)return;
  let map=telemetryNodes.get(id);
- if(!map||map.size!==pairs.length){
+ if(!map||map.size!==pairs.length||pairs.some(([label])=>!map.has(label))){
   map=new Map();const nodes=[];
   for(const [label,value] of pairs){const d=row(label,value);map.set(label,d.children[1]);nodes.push(d);}
-  $(id).replaceChildren(...nodes);telemetryNodes.set(id,map);return;
+  el.replaceChildren(...nodes);telemetryNodes.set(id,map);return;
  }
  for(const [label,value] of pairs){const dd=map.get(label);if(dd&&dd.textContent!==value)dd.textContent=value;}
 }
@@ -351,6 +678,8 @@ function renderTelemetry(s,v){
   ['Journals',`Laptop: ${s.local_journal_ok==null?'unavailable':s.local_journal_ok?'healthy':'error'} / Pi: ${t==null?'unavailable':t.journal_ok?'healthy':'error'}`],
  ]);
 }
+
+// ---------- polling ----------
 async function pollState(){
  const seq=++pollSeq;
  const ctrl=typeof AbortController==='function'?new AbortController():null;
@@ -358,20 +687,29 @@ async function pollState(){
  try{
   const s=await request('/api/state',undefined,ctrl?{signal:ctrl.signal}:undefined);
   if(seq!==pollSeq)return;
+  stationOk=true;stationError='';polled=true;
   const nextGeneration=s.input_generation||'';if(inputGeneration&&nextGeneration!==inputGeneration)disable(false);inputGeneration=nextGeneration;lastState=s;lastStateAt=Date.now();fresh=s.connected===true&&s.age_ms!=null&&s.age_ms<=750;inhibited=s.input_inhibited!==false;paused=s.pause_requested!==false;estopped=s.estop_requested!==false;if(!fresh||inhibited)disable();const t=fresh?s.telemetry:null;if(t?.controller_status?.includes('input_reset_required=true'))disable();
   syncGoal(t?.vision?.goal,t?.vision?.phase);
   let v=modeView(s,localRequested,heldCount(),streamBusy());
   if(localRequested&&(v.mode===localRequested||Date.now()-localRequestedAt>5000)){localRequested=null;v=modeView(s,null,heldCount(),streamBusy());}
   if(v.autoish&&heldCount()>0){clearActive();stream.release();}
   if(v.mode==='paused'||v.mode==='estop'||v.mode==='failsafe')takeoverReady=false;
-  else if(takeoverReady&&fresh&&!inhibited&&!v.autoish){takeoverReady=false;enabled=true;$('enable').checked=true;}
-  const conn=$('connection');if(conn)conn.dataset.state=fresh?'connected':'offline';
-  text('connection',fresh?'Pi link connected':'Pi link unavailable / stale: join DTR-Drone-Bench Wi-Fi');text('age',`Link age: ${display(s.age_ms,' ms')}`);text('source',`Source: ${t?.vision?.source||'Unavailable'}`);text('inhibition',`Pause: ${s.pause_status||'unavailable'} / E-stop: ${s.estop_status||'unavailable'}${inhibited?' · Manual input inhibited':''}`);
+  else if(takeoverReady&&fresh&&!inhibited&&!v.autoish&&currentTab==='fly'){takeoverReady=false;enabled=true;$('enable').checked=true;}
+  const st=computeStatus();
+  linkTest.sample(s,st,Date.now());
+  // A motor test stops the moment a safety gate appears or the board disarms mid-spin.
+  if(bench.active){
+   const ctx=benchCtx(st);
+   const why=bench.commonBlock(ctx)||(bench.spin&&!st.armed?'the flight board is not armed.':'')||(bench.spin?bench.spinBlock(ctx,bench.spin.ch,bench.spin.dir):'');
+   if(why){bench.cancel();bench.note=`Stopped: ${why}`;stream.release();}
+  }
+  if(bench.arm&&st.armed){bench.stopArm(bench.arm.source);stream.release();}
+  if(imuCheck.step==='right'||imuCheck.step==='left'){const gpr=imuReading(st);if(gpr)imuCheck.update(gpr[0]);}
   renderTelemetry(s,v);renderSpatial(s,v);renderButtons();
  }catch(error){
   if(seq!==pollSeq||ctrl?.signal.aborted)return;
-  const conn=$('connection');if(conn)conn.dataset.state='offline';
-  fresh=false;inhibited=true;disable();text('connection','Pi link unavailable: check DTR-Drone-Bench Wi-Fi and the laptop station');text('source','Source unavailable');text('age','Age unavailable');telemetryNodes.clear();$('telemetry-flight').replaceChildren(row('Telemetry','Unavailable: '+error.message));$('telemetry-vision').replaceChildren(row('Vision','Unavailable'));renderSpatial(null,view());renderButtons();
+  stationOk=false;stationError=error.message;polled=true;linkTest.fail();
+  fresh=false;inhibited=true;disable();telemetryNodes.clear();$('telemetry-flight').replaceChildren(row('Telemetry','Unavailable: '+error.message));$('telemetry-vision').replaceChildren(row('Vision','Unavailable'));renderSpatial(null,view());renderButtons();
  }finally{
   if(stateAbort===ctrl)stateAbort=null;
   if(seq===pollSeq)pollTimer=setTimeout(pollState,200);
@@ -412,7 +750,17 @@ async function captures(){
 }
 async function captureAction(path,payload){$('start-capture').disabled=true;try{await request(path,payload);await captures();}catch(e){text('capture-status','Capture request failed: '+e.message);}}
 $('capture-form').onsubmit=e=>{e.preventDefault();const f=new FormData(e.target),payload={distance_m:Number(f.get('distance_m')),target_label:f.get('target_label'),data_purpose:f.get('data_purpose')};if(f.get('diagnostic')){payload.diagnostic=true;payload.distance_m=null;payload.data_purpose='development';}else if(!Number.isFinite(payload.distance_m)||payload.distance_m<=0)return;if(f.get('session_group').trim())payload.session_group=f.get('session_group').trim();if(f.get('scene').trim())payload.scene=f.get('scene').trim();if(f.get('expected_count')!=='')payload.expected_count=Number(f.get('expected_count'));captureAction('/api/captures/start',payload);};$('refresh-captures').onclick=captures;
-setInterval(()=>{if(Date.now()-lastStateAt>1000&&fresh){fresh=false;disable();text('connection','Pi link stale; controls disabled. Check DTR-Drone-Bench Wi-Fi.');}stream.tick();},80);renderButtons();pollState();captures();
+
+// 80 ms: stale-link check, motor-test auto-release, live progress, and the held-input stream.
+function uiTick(){
+ const now=Date.now();
+ if(now-lastStateAt>1000&&fresh){fresh=false;disable();}
+ if(bench.tick(now))stream.release();
+ if(linkTest.due(now))finishLinkTest();
+ if(bench.active||linkTest.running||deadmanSource!==null)renderButtons();
+ stream.tick();
+}
+setInterval(uiTick,80);
 
 $('goal-yellow').onclick=()=>selectGoalColor('yellow');
 $('goal-orange').onclick=()=>selectGoalColor('orange');
@@ -421,3 +769,19 @@ $('mission-captured').onclick=()=>captureAction('/api/captures/mission-event',{e
 $('mission-scored').onclick=()=>captureAction('/api/captures/mission-event',{event:'scored'});
 
 const diagnostic=$('capture-form').elements.namedItem('diagnostic');diagnostic.onchange=()=>{const input=$('capture-form').elements.namedItem('distance_m');input.required=!diagnostic.checked;input.disabled=diagnostic.checked;};
+
+// ---------- progressive enhancement ----------
+if(typeof HTMLInputElement!=='undefined'&&!('switch' in HTMLInputElement.prototype))document.documentElement?.classList.add('no-switch');
+// Status-row edge fades where scroll-driven animations are missing.
+if(typeof CSS!=='undefined'&&!CSS.supports?.('animation-timeline','scroll()')&&typeof IntersectionObserver==='function'){
+ for(const scroller of document.querySelectorAll('.lights')){
+  const first=scroller.firstElementChild,last=scroller.lastElementChild;
+  if(!first||!last)continue;
+  const observer=new IntersectionObserver(entries=>{
+   for(const {target,intersectionRatio} of entries)scroller.classList.toggle(target===first?'more-start':'more-end',intersectionRatio<1);
+  },{root:scroller,threshold:1});
+  observer.observe(first);observer.observe(last);
+ }
+}
+try{const saved=localStorage.getItem(TAB_KEY);if(saved&&saved!==currentTab&&$('tab-'+saved))selectTab(saved,{save:false});}catch{}
+renderButtons();pollState();captures();

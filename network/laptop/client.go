@@ -59,34 +59,34 @@ type State struct {
 	Launch           LaunchCapability    `json:"launch"`
 }
 type Client struct {
-	controlMu     sync.Mutex
-	paused        atomic.Bool
-	pauseStatus   string
-	safetyPending atomic.Int64
-	disarmPending atomic.Bool
-	autoEpoch     uint64
-	modeRequested string
-	modeStatus    string
-	inhibited     atomic.Bool
-	generation    atomic.Uint64
-	epoch         uint64
-	estopStatus   string
-	transportMu   sync.Mutex
-	mu            sync.Mutex
-	conn          *net.UDPConn
-	socketMu      sync.Mutex
-	closed        bool
-	peer          netip.AddrPort
-	waitInterface string
-	key           []byte
-	session       protocol.SessionID
-	seq           map[protocol.Kind]uint64
-	tick          uint64
-	lastSentTick  uint64
-	replyAt       time.Time
-	telemetry     *protocol.Telemetry
-	received      time.Time
-	telemetryAt   time.Time
+	controlMu        sync.Mutex
+	paused           atomic.Bool
+	pauseStatus      string
+	safetyPending    atomic.Int64
+	disarmPending    atomic.Bool
+	autoEpoch        uint64
+	modeRequested    string
+	modeStatus       string
+	inhibited        atomic.Bool
+	generation       atomic.Uint64
+	epoch            uint64
+	estopStatus      string
+	transportMu      sync.Mutex
+	mu               sync.Mutex
+	conn             *net.UDPConn
+	socketMu         sync.Mutex
+	closed           bool
+	peer             netip.AddrPort
+	waitInterface    string
+	key              []byte
+	session          protocol.SessionID
+	seq              map[protocol.Kind]uint64
+	tick             uint64
+	lastSentTick     uint64
+	replyAt          time.Time
+	telemetry        *protocol.Telemetry
+	received         time.Time
+	telemetryAt      time.Time
 	unknown          bool
 	journal          *Journal
 	rxBuf            [protocol.MaxDatagram + 1]byte
@@ -117,30 +117,43 @@ func newClient(peer string, key []byte, journal *Journal) (*Client, error) {
 	c.generation.Store(generation & protocol.MaxSequence)
 	return c, nil
 }
+func interfaceIP(name string, peer net.IP) (net.IP, error) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil || iface.Flags&net.FlagUp == 0 || peer.To4() == nil {
+		return nil, ErrLink
+	}
+	addresses, err := iface.Addrs()
+	if err != nil {
+		return nil, ErrLink
+	}
+	var local net.IP
+	for _, address := range addresses {
+		subnet, ok := address.(*net.IPNet)
+		if ok && subnet.IP.To4() != nil && subnet.Contains(peer) {
+			if local != nil {
+				return nil, ErrLink
+			}
+			local = subnet.IP.To4()
+		}
+	}
+	if local == nil {
+		return nil, ErrLink
+	}
+	return local, nil
+}
+
 func dialInterface(endpoint netip.AddrPort, name string) (*net.UDPConn, error) {
 	addr := net.UDPAddrFromAddrPort(endpoint)
 	var local *net.UDPAddr
 	if name != "" {
-		iface, err := net.InterfaceByName(name)
-		if err != nil || iface.Flags&net.FlagUp == 0 || !endpoint.Addr().Is4() {
+		if !endpoint.Addr().Is4() {
 			return nil, ErrLink
 		}
-		addresses, err := iface.Addrs()
+		ip, err := interfaceIP(name, addr.IP)
 		if err != nil {
-			return nil, ErrLink
+			return nil, err
 		}
-		for _, address := range addresses {
-			subnet, ok := address.(*net.IPNet)
-			if ok && subnet.IP.To4() != nil && subnet.Contains(addr.IP) {
-				if local != nil {
-					return nil, ErrLink
-				}
-				local = &net.UDPAddr{IP: subnet.IP.To4()}
-			}
-		}
-		if local == nil {
-			return nil, ErrLink
-		}
+		local = &net.UDPAddr{IP: ip}
 	}
 	conn, err := net.DialUDP("udp", local, addr)
 	if err != nil {
@@ -353,6 +366,11 @@ func (c *Client) currentESP() *protocol.ESPStatus {
 		return nil
 	}
 	status.AgeMS += elapsed
+	if status.Diag != nil && status.Diag.OK {
+		diag := *status.Diag
+		diag.AgeMS += elapsed
+		status.Diag = &diag
+	}
 	return &status
 }
 

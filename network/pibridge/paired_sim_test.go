@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -347,7 +348,7 @@ func (s *pairedSim) awaitGround(t *testing.T, client *laptop.Client, condition s
 func (s *pairedSim) sketchStatus(t *testing.T) ([FrameSize]byte, E3) {
 	t.Helper()
 	var wire [FrameSize]byte
-	if err := s.bus.exchange([]byte{'r'}, wire[:]); err != nil {
+	if err := s.bus.exchange([]byte{'s'}, wire[:]); err != nil {
 		t.Fatal(err)
 	}
 	status, err := DecodeE3(wire[:])
@@ -493,6 +494,43 @@ func (s *pairedSim) connectPausedWithEnable(t *testing.T, enabled bool) *laptop.
 		t.Fatal("ground link re-enabled input without Resume")
 	}
 	return client
+}
+
+func TestPairedDiagnostics(t *testing.T) {
+	t.Run("E5", func(t *testing.T) {
+		s := startPairedSim(t, pairedFourFanExecutable(t), nil)
+		client := s.connectPaused(t)
+		var imu [7]byte
+		imu[0] = 'i'
+		for i, value := range [...]int16{1850, 150, -200} {
+			binary.LittleEndian.PutUint16(imu[1+2*i:3+2*i], uint16(value))
+		}
+		var ack [1]byte
+		if err := s.bus.exchange(imu[:], ack[:]); err != nil || ack[0] != 'i' {
+			t.Fatalf("inject BNO055 sample: %v, ack %q", err, ack)
+		}
+		got := s.awaitGround(t, client, "E5 with fresh BNO055 motion", func(telem protocol.Telemetry) bool {
+			return pairedPaused(telem) && telem.ESPStatus.Diag != nil && telem.ESPStatus.Diag.IMUFresh
+		})
+		st, d := got.ESPStatus, got.ESPStatus.Diag
+		if !d.OK || d.Rev != 1 || d.Build != "dry_run" || d.Airframe != "4fan" || d.ESC != "3d" ||
+			!d.Ready || d.HWFault || d.IMU != "ok" || d.GPR == nil || *d.GPR != [3]float64{18.5, 1.5, -2} ||
+			d.Motors != [4]int16{} || d.AgeMS >= 500 || d.Errors != 0 || st.BusErrors != 0 {
+			t.Fatalf("unexpected diagnostics %+v in status %+v", d, st)
+		}
+	})
+	t.Run("old_firmware", func(t *testing.T) {
+		s := startPairedSim(t, buildPairedSketch(t, "-DDTR_TEST_OLD_FIRMWARE=1"), nil)
+		client := s.connectPaused(t)
+		got := s.awaitGround(t, client, "old firmware marked after three missed E5 replies", func(telem protocol.Telemetry) bool {
+			return pairedPaused(telem) && telem.ESPStatus.Diag != nil && !telem.ESPStatus.Diag.OK
+		})
+		diag := got.ESPStatus.Diag
+		if *diag != (protocol.ESPDiag{Errors: 3}) || got.ESPStatus.BusErrors != 0 ||
+			got.ESPStatus.AckResult != "APPLIED" || got.ESPStatus.AckSeq != got.ESPStatus.LastE1Seq {
+			t.Fatalf("old firmware diagnostics disturbed control status: st=%+v diag=%+v", got.ESPStatus, diag)
+		}
+	})
 }
 
 func TestPairedPiXIAO(t *testing.T) {
@@ -677,7 +715,8 @@ func TestPairedPiXIAO(t *testing.T) {
 		s.bus.fault.Store(uint32(pairedBusOffline))
 		s.awaitGround(t, client, "ground telemetry reports controller disconnected", func(telem protocol.Telemetry) bool {
 			return !telem.ESPConnected && telem.ESPStatus == nil && telem.BenchOnly &&
-				telem.ControllerStatus == "disconnected" && telem.ControlEpoch == manual.ControlEpoch
+				strings.HasPrefix(telem.ControllerStatus, "disconnected; last_error=E1 write; bus_errors=") &&
+				telem.ControlEpoch == manual.ControlEpoch
 		})
 		s.awaitSketch(t, "sketch E1 silence failsafe with zero outputs", func(st E3) bool {
 			return st.Mode == ESPFailsafe && st.Flags&E3Failsafe != 0 && st.Flags&(E3Armed|E3ManualFresh) == 0 &&
@@ -708,7 +747,8 @@ func TestPairedPiXIAO(t *testing.T) {
 			s.awaitGround(t, client, "MANUAL before acknowledgement fault", pairedManual)
 			s.bus.fault.Store(uint32(tc.fault))
 			s.awaitGround(t, client, "invalid acknowledgements expire reflected status", func(telem protocol.Telemetry) bool {
-				return !telem.ESPConnected && telem.ESPStatus == nil && telem.ControllerStatus == "disconnected"
+				return !telem.ESPConnected && telem.ESPStatus == nil &&
+					strings.HasPrefix(telem.ControllerStatus, "disconnected; last_error=E3 read after E1; bus_errors=")
 			})
 			_, current := s.sketchStatus(t)
 			if current.Session != paused.Session || current.LastE1Seq <= paused.LastE1Seq ||

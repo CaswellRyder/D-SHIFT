@@ -1,4 +1,4 @@
-// DTR ESP32-S3 flight driver: E1/E2 in, E3 out over I2C (slave 0x42).
+// DTR ESP32-S3 flight driver: E1/E2/E4 in, E3/E5 out over I2C (slave 0x42).
 // Board: Seeed XIAO ESP32-S3 (esp32:esp32:XIAO_ESP32S3), Arduino-ESP32 3.3.12.
 // Build with DTR_BENCH_DRY_RUN=1 (dtr_config.h) for a serial-only bench checkout.
 #include <Arduino.h>
@@ -24,6 +24,8 @@ static uint8_t rxCount = 0;
 static uint32_t rxFaultsPending = 0;
 static bool estopSticky = false;
 static uint8_t latestStatus[dtr::kFrameSize];
+static uint8_t latestDiag[dtr::kFrameSize];
+static bool diagNext = false;
 
 // ---- Main-loop state ---------------------------------------------------------
 static dtr::FlightArbiter arbiter;
@@ -51,8 +53,8 @@ static bool hwFaultReported = false;
 static char serialLine[32];
 static size_t serialLen = 0;
 
-// Runs in the I2C slave context: copy into the ring, set the sticky E-stop bit
-// for any CRC-valid E1 that requests ESTOP, nothing else.
+// Runs in the I2C slave context: select the next read for a valid E4, or queue
+// the frame and set the sticky bit for a CRC-valid E1 that requests ESTOP.
 static void onI2cReceive(int count) {
   uint8_t frame[dtr::kFrameSize];
   size_t n = 0;
@@ -62,6 +64,12 @@ static void onI2cReceive(int count) {
     ++n;
   }
   const bool sized = count == static_cast<int>(dtr::kFrameSize) && n == dtr::kFrameSize;
+  if (sized && dtr::header_ok(frame, dtr::kMagicE4)) {
+    portENTER_CRITICAL_SAFE(&statusMux);
+    diagNext = true;
+    portEXIT_CRITICAL_SAFE(&statusMux);
+    return;
+  }
   const bool estop = sized && frame[0] == dtr::kMagicE1 && frame[1] == dtr::kVersion &&
                      frame[12] == static_cast<uint8_t>(dtr::Mode::ESTOP) &&
                      frame[dtr::kCrcOffset] == dtr::crc8(frame);
@@ -76,13 +84,14 @@ static void onI2cReceive(int count) {
   portEXIT_CRITICAL_SAFE(&rxMux);
 }
 
-// Zero work: serve the prebuilt status. The BCM2835 master cannot tolerate
+// Zero work: serve a prebuilt reply. The BCM2835 master cannot tolerate
 // clock stretching, so nothing here may compute or block. The core still
 // stretches briefly around this callback: see FLIGHT_INTEGRATION.txt.
 static void onI2cRequest() {
   uint8_t frame[dtr::kFrameSize];
   portENTER_CRITICAL_SAFE(&statusMux);
-  memcpy(frame, latestStatus, dtr::kFrameSize);
+  memcpy(frame, diagNext ? latestDiag : latestStatus, dtr::kFrameSize);
+  diagNext = false;
   portEXIT_CRITICAL_SAFE(&statusMux);
   Wire.write(frame, dtr::kFrameSize);
 }
@@ -90,8 +99,37 @@ static void onI2cRequest() {
 static void publishStatus(uint32_t now) {
   uint8_t frame[dtr::kFrameSize];
   arbiter.encode_status(frame, now);
+  dtr::E5Frame diag;
+  diag.build_flags = (DTR_BENCH_DRY_RUN ? dtr::E5_DRY_RUN : 0) |
+                     (DTR_AIRFRAME_4FAN ? dtr::E5_AIRFRAME_4FAN : 0) |
+                     (DTR_ESC_3D_MODE ? dtr::E5_ESC_3D : 0) |
+                     (outputsReady ? dtr::E5_OUTPUTS_READY : 0) |
+                     (hal.hwFault() ? dtr::E5_HW_FAULT : 0) |
+                     (DTR_IMU_ENABLED ? dtr::E5_IMU_ENABLED : 0) |
+                     (DTR_IMU_UART ? dtr::E5_IMU_UART : 0);
+  diag.state_flags = (arbiter.arm_holding() ? dtr::E5_ARM_HOLDING : 0) |
+                     (arbiter.need_arm_release() ? dtr::E5_NEED_ARM_RELEASE : 0) |
+                     (arbiter.stopping() ? dtr::E5_STOPPING : 0) |
+                     (arbiter.imu_fresh(now) ? dtr::E5_IMU_FRESH : 0) |
+                     (arbiter.session() != 0 ? dtr::E5_HAS_SESSION : 0) |
+                     (arbiter.pause_latched() ? dtr::E5_PAUSE_LATCHED : 0);
+#if DTR_IMU_ENABLED
+  diag.imu_state = static_cast<uint8_t>(imuDriver.state());
+  const dtr::ImuSample imu = arbiter.imu();
+  diag.gz = dtr::diag_tenths(imu.yaw_rate_deg_s, imu.valid);
+  diag.pitch = dtr::diag_tenths(imu.pitch_deg, imu.valid);
+  diag.roll = dtr::diag_tenths(imu.roll_deg, imu.valid);
+#endif
+  const dtr::MotorOutputs outputs = arbiter.outputs();
+  for (int i = 0; i < dtr::kMotorCount; ++i) diag.motors[i] = outputs.m[i];
+  const uint32_t armHold = arbiter.arm_hold_ms(now) / 10u;
+  diag.arm_hold_10ms = static_cast<uint8_t>(armHold > 255u ? 255u : armHold);
+  diag.uptime_s = static_cast<uint16_t>(now / 1000u);
+  uint8_t diagFrame[dtr::kFrameSize];
+  dtr::encode_e5(diag, diagFrame);
   portENTER_CRITICAL(&statusMux);
   memcpy(latestStatus, frame, dtr::kFrameSize);
+  memcpy(latestDiag, diagFrame, dtr::kFrameSize);
   portEXIT_CRITICAL(&statusMux);
   lastStatusPubMs = now;
 }
