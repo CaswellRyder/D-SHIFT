@@ -4,6 +4,7 @@ import (
 	"context"
 	"dtr.local/link/protocol"
 	"encoding/json"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -576,10 +577,77 @@ func TestConnectedAutoPollKeepsSummaryWhenFullGeometryExceedsPayload(t *testing.
 			t.Fatalf("target summary or source geometry changed: got %s, want %s", gotJSON, wantJSON)
 		}
 	}
-	if headroom := protocol.MaxPayload - len(out.Payload); headroom < 24 {
+	// The connected status now retains the owner and acknowledgement in the
+	// fallback payload as well.
+	if headroom := protocol.MaxPayload - len(out.Payload); headroom < 24-len(", vision, APPLIED") {
 		t.Fatalf("only %d bytes of telemetry headroom", headroom)
 	} else {
 		t.Logf("full payload %d bytes, reduced payload %d bytes, headroom %d bytes", len(full.Payload), len(out.Payload), headroom)
+	}
+}
+
+func TestWorstCaseDiagnosticsTelemetryKeepsVision(t *testing.T) {
+	sequence := uint64(1234567)
+	value, age, flag, temp := .12345678901234567, 299.123456, true, 83.125
+	phase, goal, intent := "balloon", "orange", "TRACK"
+	box, body := [4]float64{value, value, value, value}, [3]float64{value, value, value}
+	axes := [4]float64{-.12345678901234567, -.12345678901234567, -.12345678901234567, -.12345678901234567}
+	target := protocol.Target{Label: "orange_goal", Score: &value, Box: &box, BodyM: &body,
+		YawDeg: &value, ElevM: &value, TravelM: &value, AgeMS: &age}
+	avoid := target
+	avoid.Label = "green_balloon"
+	source := &Source{fetched: time.Now(), temp: &temp, vision: protocol.Vision{
+		Source: "camera", Ready: true, AgeMS: &age, FrameSequence: &sequence, Phase: &phase, GoalColor: &goal,
+		Intent: &intent, Fan: &flag, Target: &target, Avoid: &avoid, FPS: &value,
+		LensCalibrated: &flag, MountCalibrated: &flag, RangeQualified: true,
+	}}
+	link, err := newMotorLink(newMotorDevice(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer link.Close()
+	wireAge, battery := uint16(65534), 25.4
+	diag := protocol.ESPDiag{
+		OK: true, AgeMS: 9999, Rev: 1, Build: "dry_run", Airframe: "legacy", ESC: "3d", IMU: "retry",
+		GPR: &[3]float64{-3276.7, -180.1, -180.1}, Motors: [4]int16{-1000, -1000, -1000, -1000},
+		ArmMS: 2550, UptimeS: 65535, Errors: math.MaxUint64,
+	}
+	link.status = &protocol.ESPStatus{
+		Connected: true, Mode: "manual", Owner: "remote_manual", E1AgeMS: &wireAge, E2AgeMS: &wireAge,
+		LastE1Seq: 65535, LastE2Seq: 65535, AckMagic: "E2", AckSeq: 65535,
+		AckResult: "REJECTED", RejectReason: "CONTROLLER_GATE", BatteryV: &battery, Diag: &diag,
+	}
+	link.statusAt = time.Now()
+	link.busErrors, link.lastError = 123456, "E3 read after E2"
+	s := NewUnpausedBenchServer(&recording{ok: true}, source)
+	s.Motor = link
+	id := activate(t, s, 1000)
+	s.epoch = 123
+	s.manual = protocol.ManualState{Received: true, Sequence: sequence, Hold: true, Axes: &axes}
+	s.manualAt = 1000
+	s.mission = &protocol.MissionState{Sequence: sequence, Status: protocol.StatusQueued}
+	link.faultHold = true
+	req := packet(protocol.Poll, id, 2, 1299, protocol.PollPayload{})
+	full := response(protocol.TelemetryReply, req, 1299, s.telemetry(1299))
+	out := s.Handle(req, addr, 1299)
+	if full == nil || len(full.Payload) <= protocol.MaxPayload || out == nil {
+		t.Fatal("fixture did not exercise telemetry trimming")
+	}
+	t.Logf("full diagnostics fixture %d B, sent %d B of %d B", len(full.Payload), len(out.Payload), protocol.MaxPayload)
+	if _, err := protocol.Marshal(make([]byte, 32), *out); err != nil {
+		t.Fatalf("poll did not fit: %v (%s)", err, out.Payload)
+	}
+	var got protocol.Telemetry
+	if err := protocol.DecodeJSON(out.Payload, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Vision.Ready || got.Vision.Error != "" || got.Vision.Target == nil || got.Vision.Target.Label != target.Label ||
+		got.Manual.Axes == nil || got.ESPStatus == nil ||
+		got.ControllerStatus != "esp manual, remote_manual, REJECTED, input_reset_required=true" {
+		t.Fatalf("poll lost required telemetry: %s", out.Payload)
+	}
+	if (got.ESPStatus.Diag != nil && got.ESPStatus.Diag.GPR != nil) || link.status.Diag.GPR == nil {
+		t.Fatal("expected to trim GPR without altering the stored diagnostics")
 	}
 }
 

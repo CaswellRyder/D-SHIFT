@@ -158,7 +158,43 @@ type ESPStatus struct {
 	BatteryV         *float64 `json:"battery_v"`
 	BusErrors        uint64   `json:"bus_errors"`
 	LastError        string   `json:"last_error"`
+	Diag             *ESPDiag `json:"diag,omitempty"`
 }
+
+type ESPDiag struct {
+	OK       bool        `json:"ok"`
+	AgeMS    uint64      `json:"age"`
+	Rev      uint8       `json:"rev"`
+	Build    string      `json:"build"`
+	Airframe string      `json:"air"`
+	ESC      string      `json:"esc"`
+	Ready    bool        `json:"rdy"`
+	HWFault  bool        `json:"hwf"`
+	IMU      string      `json:"imu"`
+	IMUFresh bool        `json:"imu_ok"`
+	GPR      *[3]float64 `json:"gpr"`
+	Motors   [4]int16    `json:"m"`
+	ArmMS    uint16      `json:"arm_ms"`
+	Arming   bool        `json:"arming"`
+	Release  bool        `json:"release"`
+	Stopping bool        `json:"stop"`
+	UptimeS  uint16      `json:"up"`
+	Errors   uint64      `json:"err"`
+}
+
+type unsupportedESPDiag struct {
+	OK     bool   `json:"ok"`
+	Errors uint64 `json:"err"`
+}
+
+func (d ESPDiag) MarshalJSON() ([]byte, error) {
+	if !d.OK {
+		return json.Marshal(unsupportedESPDiag{Errors: d.Errors})
+	}
+	type wire ESPDiag
+	return json.Marshal(wire(d))
+}
+
 type Telemetry struct {
 	Mode             string        `json:"mode"`
 	AutoActive       bool          `json:"auto_active"`

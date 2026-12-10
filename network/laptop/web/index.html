@@ -1,28 +1,317 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DTR flight console</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head><body>
-<header><div><h1>DTR <span>Flight console</span></h1><p>Laptop operator station</p></div><strong id="bench-pill" class="bench" data-state="bench">Bench only · No motor ACK</strong></header>
-<main><nav class="setup" aria-label="Connect and use the console"><ol><li>Join <strong>DTR-Drone-Bench</strong> Wi-Fi and pick <strong>Yellow Goal</strong> or <strong>Orange Goal</strong>.</li><li>Click <strong>Resume</strong> (with ESP32: close D9, check <strong>Enable controls</strong>, hold <strong>Arm 2 s</strong>).</li><li>Click <strong>Autonomous</strong> to start hands-free flight (<strong>Space</strong> or <strong>E-stop</strong> takes over anytime).</li></ol></nav><section class="statusbar" aria-live="polite"><strong id="connection" data-state="offline">Connecting…</strong><span id="source">Source unavailable</span><span id="age">Age unavailable</span></section>
-<div class="workspace"><section class="control panel" aria-labelledby="mode-heading">
-<div class="modebar"><div class="modehead"><h2 id="mode-heading">Flight mode</h2><div class="badges" aria-live="polite"><span id="mode-badge" class="badge" data-mode="paused">Unknown · Pi link stale</span><span id="esp-badge" class="badge espbadge" data-state="none">ESP32: Not connected (bench only)</span></div></div>
-<div class="modebuttons"><button id="mode-manual" type="button" class="modebtn manualbtn" aria-pressed="false" aria-describedby="mode-hint">Manual</button><button id="mode-auto" type="button" class="modebtn autobtn" aria-pressed="false" aria-describedby="mode-hint" disabled>Autonomous</button></div>
-<div class="goalbar" role="group" aria-label="Scoring goal color"><div class="goalhead"><strong>Scoring goal</strong><span id="goal-status" class="goalstatus" role="status">Waiting for Pi goal…</span></div><div class="goalbuttons"><button id="goal-yellow" type="button" class="goalbtn yellow" data-goal="yellow" aria-pressed="false">Yellow Goal</button><button id="goal-orange" type="button" class="goalbtn orange" data-goal="orange" aria-pressed="false">Orange Goal</button></div></div>
-<p id="mode-hint" class="hint" role="status">Waiting for Pi link.</p>
-<div class="safetyrail"><button id="pause" type="button" class="stop">Pause (Esc) <small>Hold · motors neutral</small></button><button id="estop" type="button" class="estop">E-stop <small>All motors off</small></button></div>
-<div class="resetrow"><span id="inhibition">Inhibition unavailable</span><button id="resume" type="button" disabled>Resume</button><button id="reset-estop" type="button" disabled>Reset E-stop</button><button id="disarm" type="button" class="disarm">Disarm</button></div></div>
-<div class="sectionhead"><h2>Manual control</h2><label class="enable"><input id="enable" type="checkbox" disabled> Enable controls</label></div>
-<p class="muted">Hold Space or <strong>Hold to arm</strong> at neutral for 2 seconds to arm. Keep it held while flying: W/S forward and back, A/D left and right, Q/E yaw, R/F up and down, Z/X capture fan suction and blow. Release it to stop. In Autonomous, Space takes over manual control.</p>
-<div class="armrow"><button id="deadman" type="button" class="deadman" disabled>Hold to arm / deadman (2 s) <small>Keep held while moving · Space</small></button>
-<fieldset id="step" class="step"><legend>Throttle step</legend><label><input type="radio" name="step" value="0.2" checked> 20%</label><label><input type="radio" name="step" value="0.4"> 40%</label><label><input type="radio" name="step" value="0.6"> 60%</label></fieldset></div>
-<div class="controls"><div id="pad" class="pad" data-mode="manual"><button type="button" class="yawl motion" data-key="q">↺<span>Yaw Left (Q)</span></button><button type="button" class="forward motion" data-key="w">↑<span>Forward (W)</span></button><button type="button" class="yawr motion" data-key="e">↻<span>Yaw Right (E)</span></button><button type="button" class="left motion" data-key="a">←<span>Left (A)</span></button><div id="pad-center" class="padcenter" aria-live="polite">Hold deadman to fly · 20% step</div><button type="button" class="right motion" data-key="d">→<span>Right (D)</span></button><button type="button" class="back motion" data-key="s">↓<span>Back (S)</span></button></div><div class="vertical"><button type="button" class="motion" data-key="r">⇡<span>Up (R)</span></button><button type="button" class="motion" data-key="f">⇣<span>Down (F)</span></button></div></div>
-<div class="fanrow" aria-label="Manual capture fan"><button id="fan-suction" type="button" class="fanbtn" disabled>Capture Suction (Z) <small>Hold with deadman</small></button><button id="fan-blow" type="button" class="fanbtn" disabled>Score Blow (X) <small>Hold with deadman</small></button></div>
-<p id="receipt" role="status">No command sent. Receipts confirm Pi handling only.</p></section>
-<section class="telemetry panel">
-<div class="spatialcard" aria-labelledby="spatial-heading">
-<div class="spatialhead"><div><h2 id="spatial-heading">Live 3D target map &amp; mission brain</h2><p class="muted spatialsub">Body-frame 3D position from the Pi camera (drag grid to orbit)</p></div><div class="viewbtns" role="group" aria-label="3D view angle"><button id="view-iso" type="button" class="viewbtn" aria-pressed="true">3D</button><button id="view-top" type="button" class="viewbtn" aria-pressed="false">Top</button><button id="view-side" type="button" class="viewbtn" aria-pressed="false">Side</button><button id="clear-trail" type="button" class="viewbtn">Clear trail</button></div></div>
-<div id="mission-banner" class="missionbanner" data-stage="offline" role="status"><div class="bannermain"><strong id="mission-headline">Pi link offline</strong><span id="mission-detail">Join DTR-Drone-Bench Wi-Fi to see live 3D mapping and capture status.</span></div><div class="bannercounts"><span id="caught-count" class="countchip">Caught: 0</span><span id="scored-count" class="countchip">Scored: 0</span></div></div>
-<ol id="mission-steps" class="missionsteps" aria-label="Autonomous mission stage"><li data-step="search">1. Search</li><li data-step="track">2. Track</li><li data-step="capture">3. Capture</li><li data-step="caught">4. Caught!</li><li data-step="goal_track">5. Seek Goal</li><li data-step="enter">6. Score</li></ol>
-<canvas id="spatial-canvas" class="spatialcanvas" width="560" height="330" aria-label="3D spatial grid showing blimp and tracked target"></canvas>
-<div class="coordstrip" aria-live="polite"><span id="coord-target">Target: None</span><span id="coord-xyz">XYZ: Unavailable</span><span id="coord-box">Box / Fan: —</span></div>
-<div class="eventbox"><div class="eventhead"><strong>Mission &amp; capture timeline</strong><button id="clear-events" type="button" class="viewbtn">Clear log</button></div><ul id="mission-events" class="eventlist" aria-live="polite"><li class="ev-empty">Waiting for live telemetry events…</li></ul></div>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>DTR flight console</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header class="top">
+ <div class="topbar">
+  <p class="brand"><strong>DTR</strong> Flight console</p>
+  <div class="safety">
+   <button id="pause" type="button" class="pausebtn">Pause <kbd>Esc</kbd></button>
+   <button id="estop" type="button" class="estopbtn">E-STOP</button>
+  </div>
+ </div>
+ <ul class="lights" aria-label="System status">
+  <li><button type="button" class="light" id="light-pi" data-card="pi" data-level="off"><span class="lname">Pi link</span><span class="lword" id="light-pi-word">Checking</span></button></li>
+  <li><button type="button" class="light" id="light-camera" data-card="camera" data-level="off"><span class="lname">Camera</span><span class="lword" id="light-camera-word">Checking</span></button></li>
+  <li><button type="button" class="light" id="light-esp" data-card="esp" data-level="off"><span class="lname">ESP32 link</span><span class="lword" id="light-esp-word">Checking</span></button></li>
+  <li><button type="button" class="light" id="light-firmware" data-card="firmware" data-level="off"><span class="lname">ESP32 firmware</span><span class="lword" id="light-firmware-word">Checking</span></button></li>
+  <li><button type="button" class="light" id="light-imu" data-card="imu" data-level="off"><span class="lname">IMU</span><span class="lword" id="light-imu-word">Checking</span></button></li>
+  <li><button type="button" class="light" id="light-d9" data-card="d9" data-level="off"><span class="lname">Safety switch</span><span class="lword" id="light-d9-word">Checking</span></button></li>
+  <li><button type="button" class="light" id="light-motors" data-card="flight" data-level="off"><span class="lname">Motors</span><span class="lword" id="light-motors-word">Checking</span></button></li>
+ </ul>
+</header>
+
+<section class="next" id="next" data-level="off" aria-labelledby="next-label">
+ <div class="nextmain">
+  <p class="nextlabel" id="next-label">Next step</p>
+  <p class="nexttitle" id="next-title" role="status">Connecting to the laptop station…</p>
+  <p class="nextdetail" id="next-detail"></p>
+  <p class="nextwarn" id="next-warn"></p>
+ </div>
+ <button id="next-action" type="button" class="primary" hidden>Do it</button>
+</section>
+
+<div class="tabbar">
+ <div class="tabs" id="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Console sections">
+  <button type="button" role="tab" id="tab-check" aria-selected="true" focusgroupstart><span class="tabnum" aria-hidden="true">1</span>Check</button>
+  <button type="button" role="tab" id="tab-test" aria-selected="false"><span class="tabnum" aria-hidden="true">2</span>Test</button>
+  <button type="button" role="tab" id="tab-fly" aria-selected="false"><span class="tabnum" aria-hidden="true">3</span>Fly</button>
+  <button type="button" role="tab" id="tab-captures" aria-selected="false">Captures</button>
+ </div>
 </div>
-<h2>Telemetry</h2><p class="muted">Authenticated link state. Missing or stale readings stay unavailable.</p><h3>Flight &amp; mode</h3><dl id="telemetry-flight"></dl><h3>Autonomous vision guidance</h3><dl id="telemetry-vision"></dl><p class="footnote">Pause holds motors neutral; it does not hold altitude or position. E-stop cuts all motors and latches until reset. Disarm stops motors; arming again needs a fresh 2-second hold. ESP32 status reports receipt and arming, not measured motor motion. Use an independent power disconnect for physical emergency cutoff.</p></section></div>
-<section class="capture panel"><div class="sectionhead"><div><h2>Capture & review</h2><p class="muted">Record raw frames on Pi. Transfer after the take; process and review on this laptop.</p></div><button id="refresh-captures">Refresh list</button></div><p id="capture-status" role="status">Loading capture state…</p><form id="lab-config"><label>Pi lab phase<select name="phase"><option value="balloon">Balloon</option><option value="goal">Goal</option></select></label><label>Goal color<select name="goal_color"><option value="yellow">Yellow</option><option value="orange">Orange</option></select></label><button type="submit">Apply lab settings</button><button id="mission-captured" type="button" class="benchoverride">Bench override: Captured → Goal</button><button id="mission-scored" type="button" class="benchoverride">Bench override: Scored → Balloon</button></form><form id="capture-form"><label><span><input name="diagnostic" type="checkbox"> Diagnostic capture</span><small>Distance not measured; development only</small></label><label>Measured distance (m)<input name="distance_m" type="number" min="0.001" step="any" max="100" required placeholder="e.g. 2.5"></label><label>Target<select name="target_label"><option value="green_balloon">Green balloon</option><option value="purple_balloon">Purple balloon</option><option value="orange_goal">Orange goal</option><option value="yellow_goal">Yellow goal</option></select></label><label>Expected count<input name="expected_count" type="number" min="0" max="20" step="1" placeholder="Optional"></label><label>Scene<input name="scene" maxlength="48" pattern="[a-z0-9][a-z0-9_-]{0,47}" placeholder="Optional, e.g. lab-east"></label><label>Data purpose<select name="data_purpose"><option value="development">Development</option><option value="training">Training</option></select></label><label>Session group<input name="session_group" maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="Required for training"></label><button id="start-capture" type="submit">Start raw take</button></form><p class="footnote">Target must match the current Pi lab phase. No live camera preview runs here. Pi originals are retained.</p><div class="capturelists"><div><h3>On Pi</h3><div id="remote-captures">No capture list yet.</div></div><div><h3>On this laptop</h3><div id="local-captures">No transferred captures yet.</div></div></div></section></main><footer>Recording link · Local operator access · Explicit input only</footer></body></html>
+
+<main class="panels">
+<!-- ============ CHECK ============ -->
+<section role="tabpanel" id="panel-check" aria-labelledby="tab-check">
+ <div class="pw">
+  <div class="phead"><h2>System check</h2><p class="lede">Each part of the drone, top to bottom. Green means it works. Grey means the console cannot tell yet.</p></div>
+  <div class="cards">
+   <article class="card" id="card-station" data-level="off" tabindex="-1" aria-labelledby="card-station-h">
+    <div class="chead"><h3 id="card-station-h">Laptop station</h3><span class="lvl" id="card-station-lvl">Unknown</span></div>
+    <p class="cstate" id="card-station-state">Checking…</p>
+    <div class="chelp" id="card-station-help" hidden><p><strong>What this means:</strong> <span id="card-station-means"></span></p><p><strong>How to fix:</strong> <span id="card-station-fix"></span></p></div>
+    <details class="cdetails"><summary>Details</summary><dl id="card-station-details"></dl></details>
+   </article>
+   <article class="card" id="card-pi" data-level="off" tabindex="-1" aria-labelledby="card-pi-h">
+    <div class="chead"><h3 id="card-pi-h">Pi link</h3><span class="lvl" id="card-pi-lvl">Unknown</span></div>
+    <p class="cstate" id="card-pi-state">Checking…</p>
+    <div class="chelp" id="card-pi-help" hidden><p><strong>What this means:</strong> <span id="card-pi-means"></span></p><p><strong>How to fix:</strong> <span id="card-pi-fix"></span></p></div>
+    <details class="cdetails"><summary>Details</summary><dl id="card-pi-details"></dl></details>
+   </article>
+   <article class="card" id="card-camera" data-level="off" tabindex="-1" aria-labelledby="card-camera-h">
+    <div class="chead"><h3 id="card-camera-h">Camera and vision</h3><span class="lvl" id="card-camera-lvl">Unknown</span></div>
+    <p class="cstate" id="card-camera-state">Checking…</p>
+    <div class="chelp" id="card-camera-help" hidden><p><strong>What this means:</strong> <span id="card-camera-means"></span></p><p><strong>How to fix:</strong> <span id="card-camera-fix"></span></p></div>
+    <details class="cdetails"><summary>Details</summary><dl id="card-camera-details"></dl></details>
+   </article>
+   <article class="card" id="card-esp" data-level="off" tabindex="-1" aria-labelledby="card-esp-h">
+    <div class="chead"><h3 id="card-esp-h">ESP32 link</h3><span class="lvl" id="card-esp-lvl">Unknown</span></div>
+    <p class="cstate" id="card-esp-state">Checking…</p>
+    <div class="chelp" id="card-esp-help" hidden><p><strong>What this means:</strong> <span id="card-esp-means"></span></p><p><strong>How to fix:</strong> <span id="card-esp-fix"></span></p></div>
+    <details class="cdetails"><summary>Details</summary><dl id="card-esp-details"></dl></details>
+   </article>
+   <article class="card" id="card-firmware" data-level="off" tabindex="-1" aria-labelledby="card-firmware-h">
+    <div class="chead"><h3 id="card-firmware-h">ESP32 firmware</h3><span class="lvl" id="card-firmware-lvl">Unknown</span></div>
+    <p class="cstate" id="card-firmware-state">Checking…</p>
+    <div class="chelp" id="card-firmware-help" hidden><p><strong>What this means:</strong> <span id="card-firmware-means"></span></p><p><strong>How to fix:</strong> <span id="card-firmware-fix"></span></p></div>
+    <details class="cdetails"><summary>Details</summary><dl id="card-firmware-details"></dl></details>
+   </article>
+   <article class="card" id="card-imu" data-level="off" tabindex="-1" aria-labelledby="card-imu-h">
+    <div class="chead"><h3 id="card-imu-h">IMU (BNO055)</h3><span class="lvl" id="card-imu-lvl">Unknown</span></div>
+    <p class="cstate" id="card-imu-state">Checking…</p>
+    <div class="chelp" id="card-imu-help" hidden><p><strong>What this means:</strong> <span id="card-imu-means"></span></p><p><strong>How to fix:</strong> <span id="card-imu-fix"></span></p></div>
+    <details class="cdetails"><summary>Details</summary><dl id="card-imu-details"></dl></details>
+   </article>
+   <article class="card" id="card-d9" data-level="off" tabindex="-1" aria-labelledby="card-d9-h">
+    <div class="chead"><h3 id="card-d9-h">Safety switch (D9)</h3><span class="lvl" id="card-d9-lvl">Unknown</span></div>
+    <p class="cstate" id="card-d9-state">Checking…</p>
+    <div class="chelp" id="card-d9-help" hidden><p><strong>What this means:</strong> <span id="card-d9-means"></span></p><p><strong>How to fix:</strong> <span id="card-d9-fix"></span></p></div>
+    <details class="cdetails"><summary>Details</summary><dl id="card-d9-details"></dl></details>
+   </article>
+   <article class="card" id="card-flight" data-level="off" tabindex="-1" aria-labelledby="card-flight-h">
+    <div class="chead"><h3 id="card-flight-h">Flight state</h3><span class="lvl" id="card-flight-lvl">Unknown</span></div>
+    <p class="cstate" id="card-flight-state">Checking…</p>
+    <div class="chelp" id="card-flight-help" hidden><p><strong>What this means:</strong> <span id="card-flight-means"></span></p><p><strong>How to fix:</strong> <span id="card-flight-fix"></span></p></div>
+    <details class="cdetails"><summary>Details</summary><dl id="card-flight-details"></dl></details>
+   </article>
+  </div>
+ </div>
+</section>
+
+<!-- ============ TEST ============ -->
+<section role="tabpanel" id="panel-test" aria-labelledby="tab-test" hidden="until-found">
+ <div class="pw testgrid">
+  <section class="tcard t-link" aria-labelledby="lt-h">
+   <h2 id="lt-h">Link test</h2>
+   <p class="lede">Watches the link for 5 seconds: commands going out, data coming back.</p>
+   <div class="trow"><button id="linktest-run" type="button" class="primary">Run link test</button><progress id="linktest-progress" max="1" value="0" aria-label="Link test progress"></progress></div>
+   <p id="linktest-summary" class="summary" data-level="off" role="status">Not run yet.</p>
+   <ul id="linktest-rows" class="checks"></ul>
+  </section>
+
+  <section class="tcard t-motor" aria-labelledby="mt-h">
+   <h2 id="mt-h">Motor test</h2>
+   <p class="lede">Spin one fan at a time and see exactly what the flight board sends to it.</p>
+   <ol class="mtsteps">
+    <li id="mt-s1" data-state="current"><span class="sn" aria-hidden="true">1</span><div><p class="stitle">Make it safe</p><label class="confirm"><input id="bench-confirm" type="checkbox"> Propellers off or drone tied down. Hands clear.</label></div></li>
+    <li id="mt-s2" data-state="todo"><span class="sn" aria-hidden="true">2</span><div><p class="stitle">Fix anything blocking</p><button id="bench-resume" type="button">Resume</button><p class="why" id="bench-resume-why"></p></div></li>
+    <li id="mt-s3" data-state="todo"><span class="sn" aria-hidden="true">3</span><div><p class="stitle">Arm the motors</p><div class="armrow"><button id="bench-arm" type="button" class="holdbtn">Hold to arm (2 s)</button><div class="ringwrap"><progress id="bench-ring" class="ring" max="100" value="0" aria-label="Arming progress"></progress><span class="ringtext" id="bench-ring-text" aria-hidden="true">0%</span></div></div><p class="why" id="bench-arm-why"></p></div></li>
+    <li id="mt-s4" data-state="todo"><span class="sn" aria-hidden="true">4</span><div><p class="stitle">Spin each fan</p>
+     <fieldset id="bench-power" class="seg"><legend>Test power</legend><label><input type="radio" name="bench-power" value="0.15" checked> Low 15%</label><label><input type="radio" name="bench-power" value="0.3"> Medium 30%</label></fieldset>
+     <p class="hint">Hold a fan button below. It stops when you let go, or after 3 seconds. The capture fan always runs at its own fixed level.</p></div></li>
+   </ol>
+   <div class="mtbody">
+    <figure class="blimp">
+     <svg viewBox="0 0 300 420" role="img" aria-labelledby="blimp-title">
+      <title id="blimp-title">Top view of the drone, nose at the top, with its four fans on the centre line</title>
+      <ellipse class="env" cx="150" cy="190" rx="84" ry="158"/>
+      <line class="boom" x1="150" y1="346" x2="150" y2="392"/>
+      <line class="keel" x1="150" y1="40" x2="150" y2="346"/>
+      <text class="noselbl" x="150" y="22">NOSE</text>
+      <g class="fan" id="fan-3" data-out="0" data-active="false"><circle class="halo" cx="150" cy="64" r="30"/><circle class="disc white" cx="150" cy="64" r="20"/><g class="blades"><ellipse cx="150" cy="64" rx="3.5" ry="16"/><ellipse cx="150" cy="64" rx="16" ry="3.5"/></g><text class="flbl" x="186" y="60">Capture</text><text class="fsub" x="186" y="75">white · D8</text></g>
+      <g class="fan" id="fan-0" data-out="0" data-active="false"><circle class="halo" cx="150" cy="180" r="30"/><circle class="disc black" cx="150" cy="180" r="20"/><g class="blades"><ellipse cx="150" cy="180" rx="3.5" ry="16"/><ellipse cx="150" cy="180" rx="16" ry="3.5"/></g><text class="flbl" x="186" y="176">Lift</text><text class="fsub" x="186" y="191">black · D0</text></g>
+      <g class="fan" id="fan-2" data-out="0" data-active="false"><circle class="halo" cx="150" cy="272" r="30"/><circle class="disc yellow" cx="150" cy="272" r="20"/><g class="blades"><ellipse cx="150" cy="272" rx="3.5" ry="16"/><ellipse cx="150" cy="272" rx="16" ry="3.5"/></g><text class="flbl" x="186" y="268">Forward</text><text class="fsub" x="186" y="283">yellow · D3</text></g>
+      <g class="fan" id="fan-1" data-out="0" data-active="false"><circle class="halo" cx="150" cy="384" r="26"/><circle class="disc yellow" cx="150" cy="384" r="17"/><g class="blades"><ellipse cx="150" cy="384" rx="3" ry="13"/><ellipse cx="150" cy="384" rx="13" ry="3"/></g><text class="flbl" x="182" y="380">Yaw (tail)</text><text class="fsub" x="182" y="395">yellow · D1</text></g>
+     </svg>
+     <figcaption>Fans glow when the flight board drives them.</figcaption>
+    </figure>
+    <div class="motors">
+     <div class="motor" id="motor-3" data-active="false">
+      <div class="mname"><strong>Capture fan</strong><span>White, nose, pin D8</span></div>
+      <div class="mmeter"><div class="mbar" id="motor-3-bar" data-sign="0"><span></span></div><output id="motor-3-out">No data</output></div>
+      <div class="mbtns"><button type="button" class="spin" data-ch="3" data-dir="1">Suction</button><button type="button" class="spin" data-ch="3" data-dir="-1">Blow</button></div>
+      <label class="spunok"><input type="checkbox" class="spun" data-ch="3"> Spun the right way</label>
+     </div>
+     <div class="motor" id="motor-0" data-active="false">
+      <div class="mname"><strong>Lift fan</strong><span>Black, centre deck, pin D0</span></div>
+      <div class="mmeter"><div class="mbar" id="motor-0-bar" data-sign="0"><span></span></div><output id="motor-0-out">No data</output></div>
+      <div class="mbtns"><button type="button" class="spin" data-ch="0" data-dir="1">Up</button><button type="button" class="spin" data-ch="0" data-dir="-1">Down</button></div>
+      <label class="spunok"><input type="checkbox" class="spun" data-ch="0"> Spun the right way</label>
+     </div>
+     <div class="motor" id="motor-2" data-active="false">
+      <div class="mname"><strong>Forward fan</strong><span>Yellow, mid-aft, pin D3</span></div>
+      <div class="mmeter"><div class="mbar" id="motor-2-bar" data-sign="0"><span></span></div><output id="motor-2-out">No data</output></div>
+      <div class="mbtns"><button type="button" class="spin" data-ch="2" data-dir="1">Forward</button><button type="button" class="spin" data-ch="2" data-dir="-1">Back</button></div>
+      <label class="spunok"><input type="checkbox" class="spun" data-ch="2"> Spun the right way</label>
+     </div>
+     <div class="motor" id="motor-1" data-active="false">
+      <div class="mname"><strong>Yaw fan</strong><span>Yellow, tail boom, pin D1</span></div>
+      <div class="mmeter"><div class="mbar" id="motor-1-bar" data-sign="0"><span></span></div><output id="motor-1-out">No data</output></div>
+      <div class="mbtns"><button type="button" class="spin" data-ch="1" data-dir="1">Turn right</button><button type="button" class="spin" data-ch="1" data-dir="-1">Turn left</button></div>
+      <label class="spunok"><input type="checkbox" class="spun" data-ch="1"> Spun the right way</label>
+     </div>
+     <p class="why" id="bench-spin-why"></p>
+    </div>
+   </div>
+   <p id="bench-verdict" class="verdict" data-level="off" role="status">Hold a fan button to see what the ESP32 sends.</p>
+   <div class="trow"><button id="bench-disarm" type="button">Disarm when done</button></div>
+  </section>
+
+  <section class="tcard t-imu" aria-labelledby="imu-h">
+   <h2 id="imu-h">IMU test</h2>
+   <p class="lede">Checks the motion sensor sees turns, and in the right direction.</p>
+   <div class="imuview">
+    <svg class="dial" viewBox="0 0 160 92" aria-hidden="true">
+     <path class="dialarc" d="M14 82 A66 66 0 0 1 146 82"/>
+     <line class="tick" x1="80" y1="14" x2="80" y2="24"/><line class="tick" x1="14" y1="82" x2="24" y2="82"/><line class="tick" x1="146" y1="82" x2="136" y2="82"/>
+     <text class="diallbl" x="10" y="92">LEFT</text><text class="diallbl end" x="150" y="92">RIGHT</text>
+     <line class="needle" id="imu-needle" x1="80" y1="82" x2="80" y2="26"/><circle class="hub" cx="80" cy="82" r="5"/>
+    </svg>
+    <dl class="readouts"><div><dt>Turn rate</dt><dd id="imu-gz">—</dd></div><div><dt>Pitch</dt><dd id="imu-pitch">—</dd></div><div><dt>Roll</dt><dd id="imu-roll">—</dd></div></dl>
+   </div>
+   <p id="imu-prompt" class="prompt" data-step="idle" role="status">Press Start, then turn the drone by hand.</p>
+   <p id="imu-note" class="why"></p>
+   <div class="trow"><button id="imu-start" type="button" class="primary">Start turn check</button></div>
+  </section>
+
+  <section class="tcard t-cam" aria-labelledby="cam-h">
+   <h2 id="cam-h">Camera test</h2>
+   <p class="lede">Shows what the drone’s camera sees right now.</p>
+   <div class="camview" id="cam-view" data-state="empty"><img id="cam-img" alt="Latest snapshot from the drone camera" width="640" height="480" hidden><p id="cam-empty">No image yet.</p></div>
+   <div class="trow"><button id="cam-snap" type="button" class="primary">Take snapshot</button><button id="cam-live" type="button" aria-pressed="false">Live view (2 fps)</button></div>
+   <p id="cam-status" class="summary" data-level="off" role="status">Press Take snapshot to see what the camera sees.</p>
+   <p id="cam-vision" class="hint">Vision: waiting for the Pi.</p>
+  </section>
+ </div>
+</section>
+
+<!-- ============ FLY ============ -->
+<section role="tabpanel" id="panel-fly" aria-labelledby="tab-fly" hidden="until-found">
+ <div class="pw flygrid">
+  <section class="flycontrol" aria-labelledby="flight-title">
+   <div class="flystate" id="flight-state" data-level="off">
+    <p class="eyebrow">Flight state</p>
+    <h2 id="flight-title" data-mode="paused">NO LINK</h2>
+    <p id="flight-sub">Waiting for the drone</p>
+   </div>
+   <ol class="rail" aria-label="Steps to fly">
+    <li id="rail-resume" data-state="current"><span class="sn" aria-hidden="true">1</span><div class="railbody"><strong>Resume</strong>
+     <div class="railbtns"><button id="resume" type="button" disabled>Resume</button><button id="reset-estop" type="button" disabled>Reset E-stop</button></div>
+     <p class="why" id="resume-why"></p></div></li>
+    <li id="rail-arm" data-state="todo"><span class="sn" aria-hidden="true">2</span><div class="railbody"><strong>Arm</strong>
+     <p class="hint">Turn on keyboard control, then hold Space (or the button) for 2 seconds. No other keys.</p>
+     <p class="why" id="arm-why"></p></div></li>
+    <li id="rail-fly" data-state="todo"><span class="sn" aria-hidden="true">3</span><div class="railbody"><strong>Fly</strong>
+     <p class="hint">Keep holding Space while you press keys. Let go to stop.</p></div></li>
+   </ol>
+
+   <div class="kbdswitch">
+    <label class="switchlabel"><input id="enable" type="checkbox" switch role="switch" disabled> Keyboard control</label>
+    <span id="enable-state" class="switchstate" data-on="false">Off</span>
+    <p class="why" id="enable-why"></p>
+   </div>
+
+   <div class="flyinput">
+    <button id="deadman" type="button" class="holdbtn deadman" disabled><span>Hold to arm and fly</span><small>Same as holding Space</small></button>
+    <fieldset id="step" class="seg"><legend>Power per key</legend><label><input type="radio" name="step" value="0.2" checked> 20%</label><label><input type="radio" name="step" value="0.4"> 40%</label><label><input type="radio" name="step" value="0.6"> 60%</label></fieldset>
+   </div>
+
+   <div class="controls">
+    <div id="pad" class="pad" data-mode="manual">
+     <button type="button" class="yawl motion" data-key="q" disabled><b>↺</b><span>Yaw left <kbd>Q</kbd></span></button>
+     <button type="button" class="forward motion" data-key="w" disabled><b>↑</b><span>Forward <kbd>W</kbd></span></button>
+     <button type="button" class="yawr motion" data-key="e" disabled><b>↻</b><span>Yaw right <kbd>E</kbd></span></button>
+     <button type="button" class="left motion" data-key="a" disabled><b>←</b><span>Left <kbd>A</kbd></span></button>
+     <div id="pad-center" class="padcenter" aria-live="polite">Hold Space to fly</div>
+     <button type="button" class="right motion" data-key="d" disabled><b>→</b><span>Right <kbd>D</kbd></span></button>
+     <button type="button" class="back motion" data-key="s" disabled><b>↓</b><span>Back <kbd>S</kbd></span></button>
+    </div>
+    <div class="vertical">
+     <button type="button" class="motion" data-key="r" disabled><b>⇡</b><span>Up <kbd>R</kbd></span></button>
+     <button type="button" class="motion" data-key="f" disabled><b>⇣</b><span>Down <kbd>F</kbd></span></button>
+    </div>
+   </div>
+   <div class="fanrow" role="group" aria-label="Capture fan">
+    <button id="fan-suction" type="button" class="fanbtn" disabled>Capture: suction <kbd>Z</kbd></button>
+    <button id="fan-blow" type="button" class="fanbtn" disabled>Score: blow <kbd>X</kbd></button>
+   </div>
+   <p class="why" id="pad-why"></p>
+   <p id="receipt" class="receipt" role="status">No command sent yet.</p>
+
+   <div class="modebar" aria-labelledby="mode-heading">
+    <h3 id="mode-heading">Who is flying</h3>
+    <div class="modebuttons"><button id="mode-manual" type="button" class="modebtn" aria-pressed="false" aria-describedby="mode-hint">Manual</button><button id="mode-auto" type="button" class="modebtn autobtn" aria-pressed="false" aria-describedby="mode-hint" disabled>Autonomous</button></div>
+    <p id="mode-hint" class="why" role="status">Waiting for the Pi.</p>
+    <div class="goalbar" role="group" aria-labelledby="goal-heading">
+     <div class="goalhead"><strong id="goal-heading">Scoring goal colour</strong><span id="goal-status" class="hint" role="status">Waiting for the Pi…</span></div>
+     <div class="goalbuttons"><button id="goal-yellow" type="button" class="goalbtn yellow" data-goal="yellow" aria-pressed="false">Yellow goal</button><button id="goal-orange" type="button" class="goalbtn orange" data-goal="orange" aria-pressed="false">Orange goal</button></div>
+    </div>
+   </div>
+   <div class="disarmrow"><button id="disarm" type="button" class="disarmbtn">Disarm</button><p class="hint">Stops the motors. Arming again needs a new 2-second hold.</p></div>
+  </section>
+
+  <section class="flymap" aria-labelledby="spatial-heading">
+   <div class="spatialhead"><div><h2 id="spatial-heading">Live target map</h2><p class="hint">Where the camera sees the target, relative to the drone. Drag to turn the view.</p></div><div class="viewbtns" role="group" aria-label="Map view"><button id="view-iso" type="button" class="viewbtn" aria-pressed="true">3D</button><button id="view-top" type="button" class="viewbtn" aria-pressed="false">Top</button><button id="view-side" type="button" class="viewbtn" aria-pressed="false">Side</button><button id="clear-trail" type="button" class="viewbtn">Clear trail</button></div></div>
+   <div id="mission-banner" class="missionbanner" data-stage="offline" role="status"><div class="bannermain"><strong id="mission-headline">Pi link offline</strong><span id="mission-detail">Join the DTR-Drone-Bench Wi-Fi to see live mapping and capture status.</span></div><div class="bannercounts"><span id="caught-count" class="countchip">Caught: 0</span><span id="scored-count" class="countchip">Scored: 0</span></div></div>
+   <ol id="mission-steps" class="missionsteps" aria-label="Autonomous mission stage"><li data-step="search">Search</li><li data-step="track">Track</li><li data-step="capture">Capture</li><li data-step="caught">Caught</li><li data-step="goal_track">Seek goal</li><li data-step="enter">Score</li></ol>
+   <canvas id="spatial-canvas" class="spatialcanvas" width="560" height="330" aria-label="3D map showing the drone and the tracked target"></canvas>
+   <div class="coordstrip" aria-live="polite"><span id="coord-target">Target: none</span><span id="coord-xyz">Position: not available</span><span id="coord-box">Box / fan: —</span></div>
+   <div class="eventbox"><div class="eventhead"><strong>Mission and capture timeline</strong><button id="clear-events" type="button" class="viewbtn">Clear log</button></div><ul id="mission-events" class="eventlist" aria-live="polite"><li class="ev-empty">Waiting for live events…</li></ul></div>
+   <details class="eng"><summary>Engineering details</summary>
+    <h3>Flight and mode</h3><dl id="telemetry-flight"></dl>
+    <h3>Vision guidance</h3><dl id="telemetry-vision"></dl>
+    <p class="hint">Pause holds the motors at neutral. It does not hold height or position. E-stop cuts all motors and stays on until reset. The flight board reports what it sends, not whether a motor actually turns. Keep a separate power disconnect for physical emergencies.</p>
+   </details>
+  </section>
+ </div>
+</section>
+
+<!-- ============ CAPTURES ============ -->
+<section role="tabpanel" id="panel-captures" aria-labelledby="tab-captures" hidden="until-found">
+ <div class="pw">
+  <section class="capture" aria-labelledby="cap-h">
+   <div class="phead row"><div><h2 id="cap-h">Capture and review</h2><p class="lede">Record raw frames on the Pi. Move them to this laptop after the take, then process and review here.</p></div><button id="refresh-captures" type="button">Refresh list</button></div>
+   <p id="capture-status" role="status">Loading capture state…</p>
+   <form id="lab-config" class="labform">
+    <label>Pi lab phase<select name="phase"><option value="balloon">Balloon</option><option value="goal">Goal</option></select></label>
+    <label>Goal colour<select name="goal_color"><option value="yellow">Yellow</option><option value="orange">Orange</option></select></label>
+    <button type="submit">Apply lab settings</button>
+    <button id="mission-captured" type="button" class="benchoverride">Bench override: captured → goal</button>
+    <button id="mission-scored" type="button" class="benchoverride">Bench override: scored → balloon</button>
+   </form>
+   <form id="capture-form" class="capform">
+    <label class="diag"><span><input name="diagnostic" type="checkbox"> Diagnostic capture</span><small>Distance not measured. Development only.</small></label>
+    <label>Measured distance (m)<input name="distance_m" type="number" min="0.001" step="any" max="100" required placeholder="e.g. 2.5"></label>
+    <label>Target<select name="target_label"><option value="green_balloon">Green balloon</option><option value="purple_balloon">Purple balloon</option><option value="orange_goal">Orange goal</option><option value="yellow_goal">Yellow goal</option></select></label>
+    <label>Expected count<input name="expected_count" type="number" min="0" max="20" step="1" placeholder="Optional"></label>
+    <label>Scene<input name="scene" maxlength="48" pattern="[a-z0-9][a-z0-9_-]{0,47}" placeholder="Optional, e.g. lab-east"></label>
+    <label>Data purpose<select name="data_purpose"><option value="development">Development</option><option value="training">Training</option></select></label>
+    <label>Session group<input name="session_group" maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="Required for training"></label>
+    <button id="start-capture" type="submit" class="primary">Start raw take</button>
+   </form>
+   <p class="hint">The target must match the current Pi lab phase. The Pi keeps the originals.</p>
+   <div class="capturelists"><div><h3>On the Pi</h3><div id="remote-captures">No capture list yet.</div></div><div><h3>On this laptop</h3><div id="local-captures">No transferred captures yet.</div></div></div>
+  </section>
+ </div>
+</section>
+</main>
+<footer class="foot">Local operator console. It only acts on what you press.</footer>
+</body>
+</html>

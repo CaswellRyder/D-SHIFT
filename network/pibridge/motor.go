@@ -23,6 +23,8 @@ const (
 	motorAxisMinGap        = 15 * time.Millisecond
 	motorDefaultReadSettle = 1500 * time.Microsecond
 	maxTransientE1Failures = 3
+	motorDiagPeriod        = 500 * time.Millisecond
+	motorDiagRetry         = 5 * time.Second
 )
 
 type motorIntent struct {
@@ -53,6 +55,7 @@ type MotorLink struct {
 	hasLastE2                     bool
 	lastCycleAt                   time.Time
 	readSettle                    time.Duration
+	lastDiagAttempt               time.Time
 
 	mu                sync.Mutex
 	intent            motorIntent
@@ -64,6 +67,10 @@ type MotorLink struct {
 	statusAt          time.Time
 	busErrors         uint64
 	lastError         string
+	diag              protocol.ESPDiag
+	diagAt            time.Time
+	diagErrors        uint64
+	diagFailures      int
 	syncBarrierEpoch  atomic.Uint64
 	pauseBarrierEpoch atomic.Uint64
 
@@ -288,6 +295,7 @@ func (l *MotorLink) cycle(now time.Time) {
 	l.espEstopped = e1.Flags&E3EstopLatched != 0
 	l.mu.Unlock()
 	st := e1
+	diagEligible := l.synced && !estop && !disarm
 	if l.synced && e.Mode >= ESPManual && e.Flags&E1DisarmRequest == 0 &&
 		(e1.Mode == ESPManual || e1.Mode == ESPAuto) && intent.guidance && l.source != nil {
 		l.mu.Lock()
@@ -320,6 +328,7 @@ func (l *MotorLink) cycle(now time.Time) {
 						}
 					}
 					if err != nil {
+						diagEligible = false
 						l.hasLastE2 = false
 						manual := e.Mode == ESPManual || e1.Mode == ESPManual
 						l.recordFailure(operation, now, !manual)
@@ -354,7 +363,12 @@ func (l *MotorLink) cycle(now time.Time) {
 	l.lastE3 = st
 	l.hasE3 = true
 	l.statusAt = time.Now()
+	diagEligible = diagEligible && l.intent.estopEpoch == intent.estopEpoch &&
+		l.intent.disarmEpoch == intent.disarmEpoch
 	l.mu.Unlock()
+	if diagEligible {
+		l.pollDiag(now)
+	}
 }
 
 func (l *MotorLink) syncBarrier() uint64 {
@@ -392,6 +406,39 @@ func (l *MotorLink) read(magic uint8, seq uint16) (E3, error) {
 		}
 	}
 	return E3{}, errors.New("no matching E3 acknowledgement")
+}
+
+func (l *MotorLink) pollDiag(now time.Time) {
+	// Only the bus worker updates the attempt schedule and failure streak.
+	period := motorDiagPeriod
+	if l.diagFailures >= 3 {
+		period = motorDiagRetry
+	}
+	if now.Sub(l.lastDiagAttempt) < period {
+		return
+	}
+	l.lastDiagAttempt = now
+	if l.write(EncodeE4()) == nil {
+		if l.readSettle > 0 {
+			time.Sleep(l.readSettle)
+		}
+		for range 2 {
+			var wire [FrameSize]byte
+			if n, err := l.device.Read(wire[:]); err == nil && n == len(wire) {
+				if diag, err := DecodeE5(wire[:]); err == nil {
+					l.mu.Lock()
+					l.diag, l.diagAt = diag, time.Now()
+					l.diagFailures = 0
+					l.mu.Unlock()
+					return
+				}
+			}
+		}
+	}
+	l.mu.Lock()
+	l.diagErrors++
+	l.diagFailures = min(3, l.diagFailures+1)
+	l.mu.Unlock()
 }
 
 func (l *MotorLink) failedE1(operation string, now time.Time) {
@@ -457,10 +504,21 @@ func (l *MotorLink) snapshot(now time.Time) (*protocol.ESPStatus, string) {
 	l.mu.Lock()
 	age := now.Sub(l.statusAt)
 	if (l.status == nil && !l.hasE3) || age >= motorStatusLease {
+		status := fmt.Sprintf("disconnected; last_error=%s; bus_errors=%d", l.lastError, l.busErrors)
 		l.mu.Unlock()
-		return nil, "disconnected"
+		return nil, status
 	}
 	override, raw, busErrors, lastError, faultHold := l.status, l.lastE3, l.busErrors, l.lastError, l.faultHold
+	var diag *protocol.ESPDiag
+	switch {
+	case l.diagFailures >= 3:
+		diag = &protocol.ESPDiag{Errors: l.diagErrors}
+	case !l.diagAt.IsZero():
+		d := l.diag
+		d.AgeMS = uint64(max(0, now.Sub(l.diagAt).Milliseconds()))
+		d.Errors = l.diagErrors
+		diag = &d
+	}
 	l.mu.Unlock()
 	var s *protocol.ESPStatus
 	if override != nil {
@@ -471,6 +529,9 @@ func (l *MotorLink) snapshot(now time.Time) (*protocol.ESPStatus, string) {
 	}
 	s.AgeMS = uint64(max(0, age.Milliseconds()))
 	s.BusErrors, s.LastError = busErrors, lastError
+	if diag != nil {
+		s.Diag = diag
+	}
 	status := fmt.Sprintf("esp %s, %s, %s", s.Mode, s.Owner, s.AckResult)
 	if faultHold {
 		status += ", input_reset_required=true"

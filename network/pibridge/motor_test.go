@@ -19,7 +19,75 @@ const (
 	goldenE1 = "e1020403020134124433221102031be80306ff000018fcde"
 	goldenE2 = "e20204030201cdab560301005b44d20483ffffff360105b5"
 	goldenE3 = "e30204030201cdabe202000303710d0014003412cdab7eeb"
+	goldenE5 = "e502010e110485ffff7f0080bc020cfee80318fcc7cdab41"
 )
+
+func TestMotorDiagnosticsWire(t *testing.T) {
+	e4 := EncodeE4()
+	if hex.EncodeToString(e4[:]) != "e40200000000000000000000000000000000000000000092" {
+		t.Fatalf("wrong E4: %x", e4)
+	}
+	wire, _ := hex.DecodeString(goldenE5)
+	d, err := DecodeE5(wire)
+	if err != nil || !d.OK || d.Rev != 1 || d.Build != "flight" || d.Airframe != "4fan" || d.ESC != "3d" ||
+		!d.Ready || d.HWFault || d.IMU != "disabled" || d.IMUFresh || d.GPR != nil || !d.Arming ||
+		d.Release || d.Stopping || d.ArmMS != 1990 || d.UptimeS != 0xabcd ||
+		d.Motors != [4]int16{700, -500, 1000, -1000} {
+		t.Fatalf("E5 fixture: %+v, %v", d, err)
+	}
+	wire[23] ^= 1
+	if _, err := DecodeE5(wire); err == nil {
+		t.Fatal("accepted bad E5 CRC")
+	}
+	if _, err := DecodeE5(wire[:23]); err == nil {
+		t.Fatal("accepted short E5")
+	}
+}
+
+func TestMotorDiagnosticsRetryAndUrgentControl(t *testing.T) {
+	d := newMotorDevice(false)
+	l, err := newMotorLink(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	base := time.Now()
+	cycle := func(elapsed time.Duration) *protocol.ESPStatus {
+		t.Helper()
+		l.cycle(base.Add(elapsed))
+		st, status := l.snapshot(time.Now())
+		if st == nil || st.BusErrors != 0 || !l.synced || l.e1Failures != 0 || !l.nextProbe.IsZero() ||
+			st.AckSeq != l.e1Seq || !strings.HasPrefix(status, "esp ") {
+			t.Fatalf("diagnostics disturbed E1 status: %+v %s", st, status)
+		}
+		return st
+	}
+	if st := cycle(0); st.Diag != nil || d.diagWrites != 1 || d.diagReads != 2 {
+		t.Fatalf("initial failed attempt: %+v, writes=%d reads=%d", st.Diag, d.diagWrites, d.diagReads)
+	}
+	cycle(499 * time.Millisecond)
+	if d.diagWrites != 1 {
+		t.Fatal("polled before 500 ms")
+	}
+	l.Update(motorIntent{mode: ESPPause, epoch: 2, disarmEpoch: 2})
+	cycle(500 * time.Millisecond)
+	if d.diagWrites != 1 || l.disarmAck != 2 {
+		t.Fatal("diagnostics ran during urgent disarm or disarm was not acknowledged")
+	}
+	cycle(550 * time.Millisecond)
+	if st := cycle(1050 * time.Millisecond); st.Diag == nil || *st.Diag != (protocol.ESPDiag{Errors: 3}) {
+		t.Fatalf("expected unsupported diagnostics: %+v", st.Diag)
+	}
+	d.diagReply, _ = hex.DecodeString(goldenE5)
+	cycle(6049 * time.Millisecond)
+	if d.diagWrites != 3 {
+		t.Fatal("unsupported diagnostics polled before 5 s")
+	}
+	if st := cycle(6050 * time.Millisecond); st.Diag == nil || !st.Diag.OK || st.Diag.Errors != 3 ||
+		d.diagWrites != 4 || d.diagReads != 7 {
+		t.Fatalf("diagnostics did not recover: %+v, writes=%d reads=%d", st.Diag, d.diagWrites, d.diagReads)
+	}
+}
 
 func TestMotorV2GoldenVectors(t *testing.T) {
 	if crc8b([]byte("123456789")) != 0xF4 {
@@ -132,6 +200,10 @@ type motorDevice struct {
 	epoch      uint32
 	pauseEpoch uint32
 	rejectE1   uint8
+	diagWrites int
+	diagReads  int
+	wantDiag   bool
+	diagReply  []byte
 }
 
 func newMotorDevice(block bool) *motorDevice {
@@ -139,6 +211,11 @@ func newMotorDevice(block bool) *motorDevice {
 }
 
 func (d *motorDevice) Write(p []byte) (int, error) {
+	d.wantDiag = p[0] == MagicE4
+	if d.wantDiag {
+		d.diagWrites++
+		return len(p), nil
+	}
 	copy(d.last[:], p)
 	select {
 	case d.writes <- d.last:
@@ -199,6 +276,12 @@ func (d *motorDevice) Write(p []byte) (int, error) {
 }
 
 func (d *motorDevice) Read(p []byte) (int, error) {
+	if d.wantDiag {
+		d.diagReads++
+		if d.diagReply != nil {
+			return copy(p, d.diagReply), nil
+		}
+	}
 	if d.block {
 		<-d.closed
 		return 0, io.EOF
@@ -314,7 +397,11 @@ func TestMotorOfflineProbeAndRecovery(t *testing.T) {
 			if p[12] != ESPPause || p[13] != E1SessionSync {
 				t.Fatalf("unsafe probe %x", p)
 			}
-			if st, status := l.snapshot(time.Now()); st != nil || status != "disconnected" {
+			op := "E3 read after E1"
+			if fault == "nack" {
+				op = "E1 write"
+			}
+			if st, status := l.snapshot(time.Now()); st != nil || status != "disconnected; last_error="+op+"; bus_errors=1" {
 				t.Fatal("invalid transport treated as connected", st, status)
 			}
 			l.cycle(l.nextProbe.Add(-time.Millisecond))
@@ -692,7 +779,8 @@ func TestMotorHotAttachRequiresResumeFromControllerSyncPause(t *testing.T) {
 	if out == nil || protocol.DecodeJSON(out.Payload, &receipt) != nil || receipt.Status != protocol.StatusQueued || s.paused {
 		t.Fatal("bench Resume", receipt)
 	}
-	if offline := s.telemetry(10); !offline.BenchOnly || offline.ESPConnected || offline.ESPStatus != nil || offline.ControllerStatus != "disconnected" {
+	if offline := s.telemetry(10); !offline.BenchOnly || offline.ESPConnected || offline.ESPStatus != nil ||
+		offline.ControllerStatus != "disconnected; last_error=E1 write; bus_errors=1" {
 		t.Fatal("offline telemetry", offline)
 	}
 	d.offline.Store(false)

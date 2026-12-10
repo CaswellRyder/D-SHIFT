@@ -37,12 +37,13 @@ bytes 0 through 22.
   separate battery-level kill.
 - **3D vs 1D ESC PWM (`DTR_ESC_3D_MODE` in `dtr_config.h`):**
   - `DTR_ESC_3D_MODE=1` (default, reversible 3D ESCs): 50 Hz, 14-bit LEDC,
-    neutral/idle at **1500 us**, capped to `1500 +/- 150 us` (`1350..1650 us`,
-    `PWM_3D_HALF_SPAN_US`). Bidirectional channels enforce an 80 ms zero-cross
+    neutral/idle at **1500 us**, full range `1500 +/- 500 us` (`1000..2000 us`,
+    `PWM_3D_HALF_SPAN_US`). Manual keys (60% max), `kAutoAuthority` and
+    `kFanThrottle` keep actual output below that. Bidirectional channels enforce an 80 ms zero-cross
     dwell at 1500 us, 40 ms reversal stagger across channels, sensorless
     min-spin deadband floor, and curved-prop reverse scaling.
   - `DTR_ESC_3D_MODE=0` (standard 1D forward-only ESCs): 50 Hz, 14-bit LEDC,
-    idle at **1000 us**, capped to `1000..1250 us` (`PWM_MAX_US`). Negative
+    idle at **1000 us**, full range `1000..2000 us` (`PWM_MAX_US`). Negative
     commands clamp safely to 0 (no reverse spin).
 - **Manual capture/score fan control (console + E1):** while deadman (`Space`)
   is held in `MANUAL`, hold `Z` (`E1_FAN_SUCTION = 0x40`) for front-fan
@@ -139,6 +140,15 @@ moment can corrupt or fail the read.
 - **E-stop:** latches on any CRC-valid ESTOP E1, including through the receive
   ring's sticky bit. Reset with PAUSE+RESET_ESTOP at an epoch newer than the latch.
   The driver stays in PAUSE afterwards.
+
+## Read-only diagnostics (E4/E5)
+
+The Pi occasionally writes a 24-byte E4 request (magic 0xE4, version 2,
+zero padding, CRC-8). The next 24-byte read returns E5 revision 1 instead of
+E3. E5 reports the build profile, output readiness and hardware fault, IMU
+state and motion, arm-hold status, uptime, and the four signed motor outputs.
+The console uses these to identify dry-run firmware, check IMU motion, and
+show what each motor channel is commanded to do. Dry-run outputs are simulated.
 
 ## Tethered bench checkout
 

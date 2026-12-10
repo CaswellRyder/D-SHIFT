@@ -1,14 +1,77 @@
 package pibridge
 
 import (
+	"bytes"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"dtr.local/link/protocol"
 )
+
+func TestPortalCameraUsesSourceHostAndFixedPath(t *testing.T) {
+	var calls atomic.Int32
+	image := []byte{0xff, 0xd8, 0xff, 0xd9}
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Host != r.Context().Value(http.LocalAddrContextKey).(net.Addr).String() ||
+			r.Method != http.MethodGet || r.URL.String() != "/api/snapshot.jpg" {
+			t.Errorf("unexpected upstream request: %s %s %s", r.Method, r.Host, r.URL)
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Write(image)
+	}))
+	defer source.Close()
+	src, err := NewSource(source.URL + "/custom/source?unused=yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "192.168.50.1:8782"
+	h := PortalWithCamera(host, src)
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(method, "http://"+host+"/camera.jpg?t=1", nil)
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/jpeg" ||
+			w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s snapshot status=%d headers=%v", method, w.Code, w.Header())
+		}
+		if method == http.MethodGet && !bytes.Equal(w.Body.Bytes(), image) || method == http.MethodHead && w.Body.Len() != 0 {
+			t.Fatalf("%s snapshot body=%x", method, w.Body.Bytes())
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected one cached upstream GET, got %d", calls.Load())
+	}
+}
+
+func TestPortalCameraRejectsInvalidUpstream(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType string
+		size              int
+	}{
+		{"non-JPEG", "text/html", 4},
+		{"oversized", "image/jpeg", (2 << 20) + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.Write(make([]byte, tc.size))
+			}))
+			defer src.Close()
+			const host = "192.168.50.1:8782"
+			w := httptest.NewRecorder()
+			PortalWithCamera(host, &Source{URL: src.URL}).ServeHTTP(w, httptest.NewRequest("GET", "http://"+host+"/camera.jpg", nil))
+			if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"error":"camera_unavailable"`) {
+				t.Fatalf("status=%d response=%s", w.Code, w.Body)
+			}
+		})
+	}
+}
 
 func TestPortalNavigationAndNoCommandSurface(t *testing.T) {
 	s := httptest.NewUnstartedServer(nil)

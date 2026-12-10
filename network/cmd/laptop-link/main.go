@@ -24,6 +24,7 @@ func main() {
 func run() (result error) {
 	peer := flag.String("peer", "192.168.50.1:47110", "literal Pi UDP endpoint")
 	wifiInterface := flag.String("interface", "", "optional Wi-Fi interface on the directly connected Pi subnet")
+	piPortal := flag.String("pi-portal", "", "Pi camera portal URL (defaults to the peer host on port 8782)")
 	keyPath := flag.String("key-file", "", "private key path")
 	listen := flag.String("listen", "127.0.0.1:8782", "loopback operator API")
 	journalPath := flag.String("journal", "", "new private JSONL journal")
@@ -35,6 +36,17 @@ func run() (result error) {
 	flag.Parse()
 	if !laptop.ListenAddress(*listen) || *seconds < 0 || *seconds > 3600 || *journalPath == "" {
 		return fmt.Errorf("invalid listener, duration or journal")
+	}
+	if *piPortal == "" {
+		host, _, err := net.SplitHostPort(*peer)
+		if err != nil {
+			return err
+		}
+		*piPortal = "http://" + net.JoinHostPort(host, "8782")
+	}
+	camera, e := laptop.CameraProxy(*piPortal, *wifiInterface)
+	if e != nil {
+		return e
 	}
 	key, e := protocol.LoadKey(*keyPath)
 	if e != nil {
@@ -83,7 +95,7 @@ func run() (result error) {
 			http.Error(w, "capture service is not configured", 503)
 		})
 	}
-	server := &http.Server{Handler: laptop.Dashboard(host, laptop.Handler(c, host), captureHandler), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 4 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
+	server := &http.Server{Handler: laptop.Dashboard(host, laptop.HandlerWithCamera(c, host, camera), captureHandler), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 4 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	go c.Run(ctx)

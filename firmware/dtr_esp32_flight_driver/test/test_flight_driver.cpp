@@ -833,7 +833,7 @@ static void test_mixer_and_slew() {
   CHECK(o.m[MOTOR_LEFT] == 600 && o.m[MOTOR_RIGHT] == 600);
 
   CHECK(pulse_us_for(0) == PWM_MIN_US && pulse_us_for(1000) == PWM_MAX_US && pulse_us_for(5000) == PWM_MAX_US);
-  CHECK(pulse_us_for(500) == 1125);
+  CHECK(pulse_us_for(500) == PWM_MIN_US + (PWM_MAX_US - PWM_MIN_US) / 2);
   CHECK(duty_for_pulse_us(1000) == 819 && duty_for_pulse_us(1250) == 1024);
 #endif
 
@@ -1897,8 +1897,40 @@ static void test_bno055_uart_driver() {
   CHECK_NEAR(s2.yaw_rate_deg_s, -10.0f, 1e-3);
 }
 
+static void test_diagnostics_wire() {
+  E5Frame diag;
+  diag.build_flags = E5_AIRFRAME_4FAN | E5_ESC_3D | E5_OUTPUTS_READY;
+  diag.state_flags = E5_ARM_HOLDING | E5_HAS_SESSION;
+  diag.imu_state = static_cast<uint8_t>(ImuState::READY);
+  diag.gz = diag_tenths(-12.34f, true);
+  diag.pitch = diag_tenths(4000.0f, true);
+  diag.roll = diag_tenths(-4000.0f, true);
+  diag.motors[0] = 700;
+  diag.motors[1] = -500;
+  diag.motors[2] = 1000;
+  diag.motors[3] = -1000;
+  diag.arm_hold_10ms = 199;
+  diag.uptime_s = 0xabcd;
+  Frame wire{};
+  encode_e5(diag, wire.data());
+  CHECK(hex(wire.data()) == "e502010e110485ffff7f0080bc020cfee80318fcc7cdab41");
+  E5Frame decoded;
+  CHECK(decode_e5(wire.data(), decoded));
+  Frame roundtrip{};
+  encode_e5(decoded, roundtrip.data());
+  CHECK(wire == roundtrip);
+  wire[kCrcOffset] ^= 1;
+  CHECK(!decode_e5(wire.data(), decoded));
+  CHECK(diag_tenths(1.0f, false) == kMissingSigned);
+  CHECK(diag_tenths(NAN, true) == kMissingSigned);
+  CHECK(diag_tenths(INFINITY, true) == kMissingSigned);
+  CHECK(diag_tenths(-INFINITY, true) == kMissingSigned);
+  CHECK(diag_tenths(1.26f, true) == 13);
+}
+
 int main() {
   test_golden_vectors();
+  test_diagnostics_wire();
   test_e1_validation();
   test_e2_validation();
   test_wrap_helpers();

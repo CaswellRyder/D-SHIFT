@@ -2,7 +2,6 @@ package laptop
 
 import (
 	"context"
-	"dtr.local/link/protocol"
 	"encoding/json"
 	"io"
 	"net"
@@ -11,10 +10,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"dtr.local/link/protocol"
+	"dtr.local/link/protocol/snapshot"
 )
 
 // Handler accepts the loopback listener and its same-origin localhost alias.
 func Handler(c *Client, host string) http.Handler {
+	return HandlerWithCamera(c, host, nil)
+}
+
+func HandlerWithCamera(c *Client, host string, camera http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -24,6 +30,19 @@ func Handler(c *Client, host string) http.Handler {
 		}
 		if r.URL.Path == "/api/state" && r.Method == http.MethodGet {
 			json.NewEncoder(w).Encode(c.State())
+			return
+		}
+		if r.URL.Path == "/api/camera.jpg" {
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", "GET")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if camera == nil {
+				snapshot.Unavailable(w, r, "Pi portal unavailable")
+				return
+			}
+			camera.ServeHTTP(w, r)
 			return
 		}
 		if r.Method != http.MethodPost {

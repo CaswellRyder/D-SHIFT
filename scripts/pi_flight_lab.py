@@ -39,14 +39,20 @@ except ModuleNotFoundError:
 PAGE = Path(__file__).resolve().parents[1] / 'src/dtr/static/flight_lab.html'
 BUSY = ('capturing', 'exporting')
 SESSION_ID = re.compile(r'\d{8}T\d{6}-[0-9a-f]{8}')
+SNAPSHOT_IDLE_S = 3
+SNAPSHOT_INTERVAL_S = .4
 
 
-def jpeg(rgb):
+def jpeg_bytes(rgb):
     ok, encoded = cv2.imencode('.jpg', cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
                                [cv2.IMWRITE_JPEG_QUALITY, 75])
     if not ok:
         raise OSError('Preview encoding failed')
-    return base64.b64encode(encoded).decode('ascii')
+    return encoded.tobytes()
+
+
+def jpeg(rgb):
+    return base64.b64encode(jpeg_bytes(rgb)).decode('ascii')
 
 
 def _deque_metrics(times, refresh):
@@ -77,6 +83,11 @@ class Lab:
         self.root, self.identities = Path(root), identities
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.snapshot_encode_lock = threading.Lock()
+        self.snapshot_requested_at = float('-inf')
+        self.snapshot_frame_at = float('-inf')
+        self.snapshot_jpeg_at = float('-inf')
+        self.snapshot_frame = self.snapshot_jpeg = None
         self.capture = CaptureBuffer(wall_clock_offset_s=identities.get('wall_clock_offset_s', 0.))
         self.active_transfers = 0
         self.running, self.ready, self.error = True, False, None
@@ -268,6 +279,46 @@ class Lab:
                 self.ready, self.running = False, False
                 self.capture.finish(self.error, now=now)
 
+    # Called with self.lock held by the camera loop.
+    def _refresh_snapshot(self, rgb, now):
+        if self.capture.state == 'exporting' or now - self.snapshot_requested_at >= SNAPSHOT_IDLE_S:
+            self.snapshot_frame = self.snapshot_jpeg = None
+        elif now - self.snapshot_frame_at >= SNAPSHOT_INTERVAL_S:
+            self.snapshot_frame = rgb.copy()
+            self.snapshot_frame_at = now
+
+    def _snapshot_error(self):
+        if not self.running:
+            return 'Camera loop stopped'
+        if self.capture.state == 'exporting':
+            return 'Capture export in progress'
+        if self.snapshot_frame is None:
+            return 'Waiting for a camera frame'
+
+    def snapshot(self):
+        with self.snapshot_encode_lock:
+            with self.lock:
+                now = time.monotonic()
+                if now - self.snapshot_requested_at >= SNAPSHOT_IDLE_S:
+                    self.snapshot_frame = self.snapshot_jpeg = None
+                self.snapshot_requested_at = now
+                error = self._snapshot_error()
+                if error:
+                    return None, error
+                if self.snapshot_jpeg is not None and now - self.snapshot_jpeg_at < SNAPSHOT_INTERVAL_S:
+                    return self.snapshot_jpeg, None
+                rgb = self.snapshot_frame
+            try:
+                image = jpeg_bytes(rgb)
+            except (OSError, cv2.error):
+                return None, 'Camera frame encoding failed'
+            with self.lock:
+                error = self._snapshot_error()
+                if error:
+                    return None, error
+                self.snapshot_jpeg, self.snapshot_jpeg_at = image, time.monotonic()
+                return image, None
+
     def loop(self):
         try:
             while self.running:
@@ -323,6 +374,7 @@ class Lab:
                     exporting = self.capture.state == 'exporting'
                     if exporting:
                         self.ready = False
+                    self._refresh_snapshot(rgb, self.last_frame_at)
                     preview = (self.capture_mode == "legacy" and not busy_before and not exporting and now - self.preview_at >= .5
                                and now - self.watched_at < 3)
                 if exporting:
@@ -353,6 +405,8 @@ class Lab:
                 self.capture.finish(self.error)
         finally:
             with self.lock:
+                self.running = False
+                self.snapshot_frame = self.snapshot_jpeg = None
                 self.capture.finish('Camera loop stopped before the take finished')
                 try:
                     self.rehearsal.cancel_pending(time.monotonic())
@@ -446,6 +500,11 @@ def make_handler(lab, port):
                 return self.reply(200, dict(captures=lab.raw_captures()))
             if path == '/api/state':
                 return self.reply(200, lab.state())
+            if path == '/api/snapshot.jpg':
+                image, error = lab.snapshot()
+                if error:
+                    return self.reply(503, dict(error=error))
+                return self.reply(200, image, 'image/jpeg')
             if path == '/api/mapping':
                 telemetry = getattr(lab.pipeline, 'telemetry', None)
                 if telemetry is None:
@@ -675,7 +734,7 @@ def main():
             ultrasonic = PigpioHCSR04(args.ultrasonic_trig, args.ultrasonic_echo)
             if ultrasonic.start():
                 capture_gate = CaptureProximityGate(threshold_cm=args.ultrasonic_capture_cm)
-        mission = Mission('orange', target_sizes=telemetry.geometry.sizes,
+        mission = Mission('yellow', target_sizes=telemetry.geometry.sizes,
                           vector=telemetry.vector_creator(
                               triangle_point_down=not args.triangle_point_up))
         lab = Lab(source, FlightPipeline(worker, ColorTracker(), mission, telemetry=telemetry,

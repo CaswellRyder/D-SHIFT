@@ -194,6 +194,15 @@ func validateShape(raw []byte, typ reflect.Type) error {
 	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return errJSON
 	}
+	if typ == reflect.TypeFor[ESPDiag]() {
+		var header unsupportedESPDiag
+		if json.Unmarshal(raw, &header) != nil {
+			return errJSON
+		}
+		if !header.OK {
+			typ = reflect.TypeFor[unsupportedESPDiag]()
+		}
+	}
 	switch typ.Kind() {
 	case reflect.Struct:
 		var fields map[string]json.RawMessage
