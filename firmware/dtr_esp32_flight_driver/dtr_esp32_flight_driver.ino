@@ -100,19 +100,21 @@ static void publishStatus(uint32_t now) {
   uint8_t frame[dtr::kFrameSize];
   arbiter.encode_status(frame, now);
   dtr::E5Frame diag;
-  diag.build_flags = (DTR_BENCH_DRY_RUN ? dtr::E5_DRY_RUN : 0) |
-                     (DTR_AIRFRAME_4FAN ? dtr::E5_AIRFRAME_4FAN : 0) |
-                     (DTR_ESC_3D_MODE ? dtr::E5_ESC_3D : 0) |
-                     (outputsReady ? dtr::E5_OUTPUTS_READY : 0) |
-                     (hal.hwFault() ? dtr::E5_HW_FAULT : 0) |
-                     (DTR_IMU_ENABLED ? dtr::E5_IMU_ENABLED : 0) |
-                     (DTR_IMU_UART ? dtr::E5_IMU_UART : 0);
-  diag.state_flags = (arbiter.arm_holding() ? dtr::E5_ARM_HOLDING : 0) |
-                     (arbiter.need_arm_release() ? dtr::E5_NEED_ARM_RELEASE : 0) |
-                     (arbiter.stopping() ? dtr::E5_STOPPING : 0) |
-                     (arbiter.imu_fresh(now) ? dtr::E5_IMU_FRESH : 0) |
-                     (arbiter.session() != 0 ? dtr::E5_HAS_SESSION : 0) |
-                     (arbiter.pause_latched() ? dtr::E5_PAUSE_LATCHED : 0);
+  diag.build_flags = static_cast<uint8_t>(
+      (DTR_BENCH_DRY_RUN ? dtr::E5_DRY_RUN : 0) |
+      (DTR_AIRFRAME_4FAN ? dtr::E5_AIRFRAME_4FAN : 0) |
+      (DTR_ESC_3D_MODE ? dtr::E5_ESC_3D : 0) |
+      (outputsReady ? dtr::E5_OUTPUTS_READY : 0) |
+      (hal.hwFault() ? dtr::E5_HW_FAULT : 0) |
+      (DTR_IMU_ENABLED ? dtr::E5_IMU_ENABLED : 0) |
+      (DTR_IMU_UART ? dtr::E5_IMU_UART : 0));
+  diag.state_flags = static_cast<uint8_t>(
+      (arbiter.arm_holding() ? dtr::E5_ARM_HOLDING : 0) |
+      (arbiter.need_arm_release() ? dtr::E5_NEED_ARM_RELEASE : 0) |
+      (arbiter.stopping() ? dtr::E5_STOPPING : 0) |
+      (arbiter.imu_fresh(now) ? dtr::E5_IMU_FRESH : 0) |
+      (arbiter.session() != 0 ? dtr::E5_HAS_SESSION : 0) |
+      (arbiter.pause_latched() ? dtr::E5_PAUSE_LATCHED : 0));
 #if DTR_IMU_ENABLED
   diag.imu_state = static_cast<uint8_t>(imuDriver.state());
   const dtr::ImuSample imu = arbiter.imu();
