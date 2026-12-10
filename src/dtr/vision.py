@@ -220,6 +220,51 @@ def consolidate_rims(candidates, conservative=False):
 _MORPH_KERNELS = {k: np.ones((k, k), np.uint8) for k in (3, 5, 9)}
 
 
+def mask_roi(raw, kernel):
+    """Padded box around a mask's foreground, or None for an empty mask.
+
+    A k x k close never adds foreground outside the foreground's bounding box, and at
+    least 2 * (k // 2) background pixels beyond it make the ROI close equal the frame
+    close inside the ROI (OpenCV's dilate/erode border values are neutral). A k pad is
+    enough for that and leaves the 1-px background ring findContours needs. ROI edges
+    clamped to the frame edge match the full-frame border handling exactly.
+    """
+    x, y, w, h = cv2.boundingRect(raw)
+    if w == 0:
+        return None
+    height, width = raw.shape[:2]
+    pad = max(1, kernel)
+    return (max(0, x - pad), max(0, y - pad), min(width, x + w + pad), min(height, y + h + pad))
+
+
+def roi_contours(raw, kernel, retrieval, roi):
+    """findContours on the closed ROI, in frame coordinates; identical to full frame.
+
+    `kernel` is 1 (no close) or a preset close size (3, 5 or 9). `roi` comes from
+    mask_roi(); for an empty mask (roi None) this returns no contours and no hierarchy,
+    as findContours does on an all-zero mask.
+    """
+    if kernel != 1 and kernel not in _MORPH_KERNELS:
+        raise ValueError(f"Unsupported close kernel {kernel!r}; use 1 or one of {sorted(_MORPH_KERNELS)}")
+    if roi is None:
+        return (), None
+    x1, y1, x2, y2 = roi
+    mask = raw[y1:y2, x1:x2]
+    if kernel != 1:
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _MORPH_KERNELS[kernel])
+    return cv2.findContours(mask, retrieval, cv2.CHAIN_APPROX_SIMPLE, offset=(x1, y1))
+
+
+_BOX_CHROMA_LIMIT = 4  # Beyond ~4 boxes one full-frame chroma pass costs less.
+
+
+def box_chroma(rgb, x, y, w, h):
+    """max(R,G,B) - min(R,G,B) inside one box; the same values as a full-frame pass."""
+    roi = rgb[y:y + h, x:x + w]
+    r, g, b = cv2.split(roi)
+    return cv2.subtract(cv2.max(cv2.max(r, g), b), cv2.min(cv2.min(r, g), b))
+
+
 def proposals(rgb, task, limit=DEFAULT_LIMIT, min_area=6, profile=DEFAULT_PROFILE):
     from .tracking import iou
 
@@ -236,28 +281,20 @@ def proposals(rgb, task, limit=DEFAULT_LIMIT, min_area=6, profile=DEFAULT_PROFIL
     candidates = []
     height, width = rgb.shape[:2]
     compact_balloon = task == "balloon" and profile == GREEN_PURPLE_PROFILE
-    chroma = None
+    chroma, chroma_boxes = None, 0  # Per-box chroma until a full-frame pass is cheaper.
     masks = list(enumerate(color_masks(rgb, task, profile)))
     if task == "goal" and profile == "orange_local":
         masks.append((0, orange_local_mask(rgb)))
     for color, raw in masks:
-        if not cv2.countNonZero(raw):
-            continue
-        if compact_balloon and chroma is None:
-            # HSV saturation alone is unreliable near black. max(R,G,B)-min(R,G,B)
-            # measures actual colour signal (S*V), without a lighting-specific cutoff.
-            r, g, b = cv2.split(rgb)
-            chroma = cv2.subtract(cv2.max(cv2.max(r, g), b), cv2.min(cv2.min(r, g), b))
         kernels = (1, 3) if task == "balloon" else (1, 5)
         if task == "goal" and profile == "goal_gap9":
             # Train-first ablation: bridge wider breaks without expanding HSV bands.
             kernels = (1, 5, 9)
+        # Close and trace only around the foreground; a box-bound pass is bit-identical.
+        roi = mask_roi(raw, max(kernels))
+        if roi is None:
+            continue
         for kernel in kernels:
-            mask = (
-                raw
-                if kernel == 1
-                else cv2.morphologyEx(raw, cv2.MORPH_CLOSE, _MORPH_KERNELS[kernel])
-            )
             retrieval = (
                 cv2.RETR_EXTERNAL
                 if task == "balloon" and profile == "balloon_external"
@@ -268,15 +305,18 @@ def proposals(rgb, task, limit=DEFAULT_LIMIT, min_area=6, profile=DEFAULT_PROFIL
                 RED_BLUE_PROFILE, GREEN_PURPLE_PROFILE,
             ):
                 retrieval = cv2.RETR_CCOMP
-            contours, hierarchy = cv2.findContours(mask, retrieval, cv2.CHAIN_APPROX_SIMPLE)
-            parents = hierarchy[0, :, 3] if (retrieval == cv2.RETR_CCOMP and hierarchy is not None) else None
-            for contour_index, contour in enumerate(contours):
+            contours, hierarchy = roi_contours(raw, kernel, retrieval, roi)
+            # CCOMP keeps foreground islands inside hoops, unlike RETR_EXTERNAL.
+            # Child contours are holes in a component, not additional balloons.
+            order = (
+                np.flatnonzero(hierarchy[0, :, 3] == -1).tolist()
+                if retrieval == cv2.RETR_CCOMP and hierarchy is not None
+                else range(len(contours))
+            )
+            for contour_index in order:
+                contour = contours[contour_index]
                 if min_area > 0 and len(contour) < 3:
                     continue  # Fewer than three vertices cannot enclose positive area.
-                # CCOMP keeps foreground islands inside hoops, unlike RETR_EXTERNAL.
-                # Child contours are holes in a component, not additional balloons.
-                if parents is not None and parents[contour_index] != -1:
-                    continue
                 area = cv2.contourArea(contour)
                 # Reject tiny contours before paying for a second native call.
                 # This preserves the existing selection rule exactly.
@@ -298,10 +338,20 @@ def proposals(rgb, task, limit=DEFAULT_LIMIT, min_area=6, profile=DEFAULT_PROFIL
                     compactness = 4 * np.pi * area / (perimeter * perimeter)
                     if compactness < BALLOON_MIN_COMPACTNESS:
                         continue
+                    # HSV saturation alone is unreliable near black. max(R,G,B)-min(R,G,B)
+                    # measures actual colour signal (S*V), without a lighting cutoff.
                     # Mean over the WHOLE box includes zeros outside coloured pixels:
                     # hollow rims and sparse speckle lose to filled colour evidence.
                     # Scale invariant: a large dim blob cannot win on area alone.
-                    roi_sig = cv2.bitwise_and(chroma[y:y+h, x:x+w], raw[y:y+h, x:x+w])
+                    # Computed per surviving box, not per frame: same values, less work.
+                    if chroma is None and chroma_boxes < _BOX_CHROMA_LIMIT:
+                        chroma_boxes += 1
+                        box_signal = box_chroma(rgb, x, y, w, h)
+                    else:
+                        if chroma is None:
+                            chroma = box_chroma(rgb, 0, 0, width, height)
+                        box_signal = chroma[y:y+h, x:x+w]
+                    roi_sig = cv2.bitwise_and(box_signal, raw[y:y+h, x:x+w])
                     proposal_score = compactness * cv2.sumElems(roi_sig)[0] / (w * h * 255)
                 else:
                     proposal_score = float(np.sqrt(area) * (area / (w * h)) ** 2)

@@ -10,7 +10,7 @@ import time
 import cv2
 import numpy as np
 
-from .vision import color_masks
+from .vision import HSV_RANGES, mask_roi, roi_contours
 from .goal_evidence import CLASSES, SHAPES, goal_evidence
 
 GOAL_COLORS = ("orange", "yellow")  # Index matches the goal color_masks order.
@@ -50,7 +50,9 @@ def order_corners(points):
             points[np.argmax(total)], points[np.argmax(diff)]]
 
 
-_CLOSE_KERNEL = np.ones((3, 3), np.uint8)
+_CLOSE_SIZE = 3
+_ORANGE_WRAP = (np.array((170, 45, 30), np.uint8), np.array((179, 255, 255), np.uint8))
+_GOAL_BOUNDS = [(np.array(lo, np.uint8), np.array(hi, np.uint8)) for lo, hi in HSV_RANGES["goal"]]
 _COARSE_ASPECT_MIN = min(lo for lo, _ in ASPECT_LIMITS.values())
 _COARSE_ASPECT_MAX = max(hi for _, hi in ASPECT_LIMITS.values())
 
@@ -94,6 +96,24 @@ def shape_hint(hull):
     return None, None
 
 
+def goal_color_masks(rgb, colors=GOAL_COLORS):
+    """The goal "v2" colour_masks, computed only for the requested colours.
+
+    Returns one mask per GOAL_COLORS entry, None for colours not requested.
+    """
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    masks = []
+    for color, (lo, hi) in zip(GOAL_COLORS, _GOAL_BOUNDS):
+        if color not in colors:
+            masks.append(None)
+            continue
+        mask = cv2.inRange(hsv, lo, hi)
+        if color == "orange":
+            mask |= cv2.inRange(hsv, *_ORANGE_WRAP)  # Orange also wraps through red hues.
+        masks.append(mask)
+    return masks
+
+
 def goal_candidates(rgb, colors=GOAL_COLORS):
     """Outer contours in the requested colours: hollow, then nearest, alternating colours."""
     unknown = set(colors) - set(GOAL_COLORS)
@@ -101,18 +121,20 @@ def goal_candidates(rgb, colors=GOAL_COLORS):
         raise ValueError(f"Goal colors must be drawn from {GOAL_COLORS}")
     height, width = rgb.shape[:2]
     found = []
-    for index, raw in enumerate(color_masks(rgb, "goal", "v2")):
-        color = GOAL_COLORS[index]
-        if color not in colors or not cv2.countNonZero(raw):
+    for color, raw in zip(GOAL_COLORS, goal_color_masks(rgb, colors)):
+        if raw is None:
             continue
-        mask = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, _CLOSE_KERNEL)
-        contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        # Close and trace only around the foreground; bit-identical to a full-frame pass.
+        roi = mask_roi(raw, _CLOSE_SIZE)
+        if roi is None:
+            continue
+        contours, hierarchy = roi_contours(raw, _CLOSE_SIZE, cv2.RETR_CCOMP, roi)
         if hierarchy is None:
             continue
         hierarchy = hierarchy[0]
-        for i, contour in enumerate(contours):
-            if hierarchy[i][3] != -1:
-                continue  # Holes are read from the parent below.
+        # Holes are read from their parent below; only outer contours are candidates.
+        for i in np.flatnonzero(hierarchy[:, 3] == -1).tolist():
+            contour = contours[i]
             x, y, w, h = cv2.boundingRect(contour)
             if min(w, h) < MIN_SIDE:
                 continue
@@ -165,9 +187,19 @@ def validate_goal_model(metadata):
         raise ValueError("Goal search requires the seven-class goal model")
 
 
-def _triangle_point_down(candidate):
-    if candidate["shape"] != "triangle" or candidate["hollow"] < HOLLOW:
+def _triangle_point_down(candidate, solid_max_side=None):
+    """True/False for a clear apex below/above the base; None when unclear.
+
+    Solid (non-hollow) triangles are left unflipped: near, they are usually clutter. With
+    `solid_max_side` set, solid triangles no larger than that many pixels are oriented
+    too, since a distant hoop's opening blurs shut (opt-in; see wave-1 ablation D).
+    """
+    if candidate["shape"] != "triangle":
         return None
+    if candidate["hollow"] < HOLLOW:
+        x1, y1, x2, y2 = candidate["box"]
+        if solid_max_side is None or max(x2 - x1, y2 - y1) > solid_max_side:
+            return None
     # A clear apex lies above or below the more level base and between its ends.
     (top_x, top_y), (mid_x, mid_y), (bottom_x, bottom_y) = sorted(
         candidate["corners"], key=lambda point: point[1])
@@ -180,8 +212,13 @@ def _triangle_point_down(candidate):
 
 
 def find_goals(rgb, predictor, colors=GOAL_COLORS, threshold=DEFAULT_THRESHOLD,
-                 max_crops=DEFAULT_MAX_CROPS, color_threshold=DEFAULT_COLOR_THRESHOLD):
-    """Confirm matching shape and conditional colour evidence. Observational only."""
+                 max_crops=DEFAULT_MAX_CROPS, color_threshold=DEFAULT_COLOR_THRESHOLD,
+                 solid_triangle_max_side=None):
+    """Confirm matching shape and conditional colour evidence. Observational only.
+
+    `solid_triangle_max_side` (px, default off) lets small solid triangles be flipped to
+    the model's point-down view like hollow ones; see _triangle_point_down.
+    """
     validate_goal_model(predictor.metadata)
     if not np.isfinite(threshold) or not 0.5 < threshold <= 1:
         raise ValueError("Invalid shape threshold")
@@ -189,11 +226,15 @@ def find_goals(rgb, predictor, colors=GOAL_COLORS, threshold=DEFAULT_THRESHOLD,
         raise ValueError("max_crops must be a nonnegative integer")
     if not np.isfinite(color_threshold) or not 0.5 <= color_threshold <= 1:
         raise ValueError("Invalid colour threshold")
+    if solid_triangle_max_side is not None and not (
+            np.isfinite(solid_triangle_max_side) and solid_triangle_max_side > 0):
+        raise ValueError("solid_triangle_max_side must be a positive pixel size")
     classes = predictor.metadata["classes"]
     start = time.perf_counter()
     candidates = goal_candidates(rgb, colors)[:max_crops]
     searched = time.perf_counter()
-    orientations = [_triangle_point_down(candidate) for candidate in candidates]
+    orientations = [_triangle_point_down(candidate, solid_triangle_max_side)
+                    for candidate in candidates]
     crops = []
     for candidate, point_down in zip(candidates, orientations):
         x1, y1, x2, y2 = candidate["crop_box"]

@@ -18,13 +18,15 @@ from .goal_evidence import goal_evidence
 
 
 def quantize(values, scale, zero_point, dtype=np.int8):
-    if scale <= 0:
+    if not np.isfinite(scale) or scale <= 0:
         raise ValueError("Invalid quantization scale")
     bounds = np.iinfo(dtype)
     return np.clip(np.rint(values / scale + zero_point), bounds.min, bounds.max).astype(dtype)
 
 
 def softmax(logits):
+    if not np.isfinite(logits).all():
+        raise ValueError("Non-finite model logits")
     exp = np.exp(logits - np.max(logits, axis=-1, keepdims=True))
     return exp / exp.sum(axis=-1, keepdims=True)
 
@@ -62,6 +64,7 @@ def _load_interpreter():
     """
     if os.environ.get("DTR_TFLITE_LIBRARY"):
         from .native_tflite import Interpreter
+
         return Interpreter, "native_tflite"
     try:
         from tflite_runtime.interpreter import Interpreter
@@ -73,10 +76,13 @@ def _load_interpreter():
         return tf.lite.Interpreter, "tensorflow"
     except ImportError:
         from .native_tflite import Interpreter
+
         return Interpreter, "native_tflite"
 
 
 class Predictor:
+    """Single-owner crop classifier with a reusable batch-1 interpreter."""
+
     def __init__(self, model_path, allow_unvalidated=False, num_threads=None):
         threads = resolve_tflite_threads(num_threads)
         path = Path(model_path)
@@ -107,17 +113,14 @@ class Predictor:
             raise ValueError("Model tensor dtype does not match metadata")
         if self.output["shape"].tolist() != [1, len(self.metadata["classes"])]:
             raise ValueError("Output classes do not match metadata")
+        self._input_buf = np.empty(expected, dtype=expected_dtype)
+        self._tensor_view = getattr(self.interpreter, "_tensor_view", None)
+        self._quant_lut = None
         if self.input["dtype"] == np.int8:
             scale, zero = self.input["quantization"]
             self._quant_lut = quantize(np.arange(256, dtype=np.float32), scale, zero, np.int8)
-            size = self.metadata["size"]
-            self._input_buf = np.empty((1, size, size, 3), dtype=np.int8)
-        else:
-            self._quant_lut = None
-            self._input_buf = None
 
-    def predict(self, rgb):
-        start = time.perf_counter()
+    def _resize(self, rgb):
         if isinstance(rgb, (str, Path)):
             with Image.open(rgb) as opened:
                 im = opened.convert("RGB")
@@ -127,21 +130,42 @@ class Predictor:
                 raise ValueError("Expected HWC RGB uint8 image")
             im = Image.fromarray(array)
         size = self.metadata["size"]
-        if self._quant_lut is not None:
-            resized = np.asarray(im.resize((size, size), Image.Resampling.BILINEAR), dtype=np.uint8)
-            np.take(self._quant_lut, resized, out=self._input_buf[0])
-            values = self._input_buf
+        return np.asarray(im.resize((size, size), Image.Resampling.BILINEAR), dtype=np.uint8)
+
+    def _encode_input(self, resized, destination):
+        if self._quant_lut is None:
+            np.copyto(destination, resized)
         else:
-            values = np.asarray(im.resize((size, size), Image.Resampling.BILINEAR), dtype=np.float32)[
-                None
-            ]
-        self.interpreter.set_tensor(self.input["index"], values)
+            # Every uint8 index is valid. Clip mode lets take write directly into the buffer.
+            np.take(self._quant_lut, resized, out=destination, mode="clip")
+
+    def _write_input(self, rgb):
+        resized = self._resize(rgb)
+        index = self.input["index"]
+        view = self._tensor_view(index) if self._tensor_view is not None else None
+        if view is not None:
+            self._encode_input(resized, view[0])
+            return
+        self._encode_input(resized, self._input_buf[0])
+        self.interpreter.set_tensor(index, self._input_buf)
+
+    def predict_many(self, images):
+        """Classify crops in order using the same batch-1 path as predict."""
+        return [self.predict(image) for image in images]
+
+    def predict(self, rgb):
+        start = time.perf_counter()
+        self._write_input(rgb)
         self.interpreter.invoke()
-        logits = self.interpreter.get_tensor(self.output["index"])[0].astype(np.float32)
+        index = self.output["index"]
+        view = self._tensor_view(index) if self._tensor_view is not None else None
+        logits = (self.interpreter.get_tensor(index) if view is None else view)[0]
         if self.output["dtype"] == np.int8:
             scale, zero = self.output["quantization"]
-            logits = (logits - zero) * scale
-        scores = softmax(logits)
+            logits = (logits.astype(np.float32) - zero) * scale
+        return self._result(softmax(logits), start)
+
+    def _result(self, scores, start):
         best = int(scores.argmax())
         label = self.metadata["classes"][best]
         result = {
@@ -149,13 +173,13 @@ class Predictor:
             "score": float(scores[best]),
             "scores": scores.tolist(),
             "accepted": bool(label != "background" and scores[best] >= self.metadata["threshold"]),
-            "latency_ms": (time.perf_counter() - start) * 1000,
+            "latency_ms": 0.0,
             "synthetic_training": self.metadata["synthetic_training"],
             "deployment_approved": self.metadata["deployment_approved"],
         }
         if self.metadata["task"] == "goal":
-            result["goal_evidence"] = goal_evidence(scores,self.metadata["classes"])
-        result["latency_ms"] = (time.perf_counter()-start)*1000
+            result["goal_evidence"] = goal_evidence(scores, self.metadata["classes"])
+        result["latency_ms"] = (time.perf_counter() - start) * 1000
         return result
 
 
@@ -188,4 +212,5 @@ def benchmark(model, image, count=100, allow_unvalidated=False, num_threads=None
         "backend": predictor.backend,
         "library_path": predictor.library_path,
         "num_threads": predictor.num_threads,
+        "xnnpack": getattr(predictor.interpreter, "xnnpack", None),
     }

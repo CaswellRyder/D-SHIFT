@@ -36,6 +36,18 @@ PHASES = ("balloon", "capture", "goal")
 COMMANDS = ("SEARCH", "TRACK", "LOST", "FAN_ON", "ENTER", "AVOID")
 PROTOCOL_VERSION = 1
 MIN_CENTER_FRACTION = 0.6  # Below this centre-line/box height ratio, trust the box height.
+MAX_GOAL_CLOSE = 9  # Bounds the tracker's close kernel (and its halo) on the Pi.
+
+
+def _focal_length(value):
+    """A finite, positive focal length in pixels, or ValueError."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("fx_px must be a finite positive number") from None
+    if not (math.isfinite(value) and value > 0):
+        raise ValueError("fx_px must be a finite positive number")
+    return value
 
 
 def iou(a, b):
@@ -95,8 +107,37 @@ class Track:
 class ColorTracker:
     def __init__(self, width=320, height=240, min_pixels=4, max_misses=4, confirm_timeout=2.5,
                  window_scale=2.5, min_window=24, max_tracks=6, alpha=0.5, max_growth=1.6,
-                 min_match_iou=0.3, max_size_ratio=1.5, follow_jump=0.5):
+                 min_match_iou=0.3, max_size_ratio=1.5, follow_jump=0.5, goal_close=3,
+                 fx_px=None, provisional_hits=0, provisional_window_s=1.0, provisional_iou=0.2,
+                 provisional_refresh=False):
         self.width, self.height = width, height
+        # Opt-in hysteresis for sub-threshold detections flagged `provisional`: an
+        # unmatched one only becomes a track after `provisional_hits` matching hits from
+        # distinct search frames, the first and last no more than `provisional_window_s`
+        # apart. 0 (default) ignores provisional detections entirely. With
+        # `provisional_refresh`, a provisional detection that associates with an existing
+        # track nothing stronger claimed in the same result also refreshes that track;
+        # one whose track was already claimed goes through the hysteresis instead.
+        if not isinstance(provisional_hits, int) or isinstance(provisional_hits, bool) or provisional_hits < 0:
+            raise ValueError("provisional_hits must be a nonnegative integer")
+        if not (math.isfinite(provisional_window_s) and provisional_window_s >= 0):
+            raise ValueError("provisional_window_s must be a finite nonnegative number")
+        self.provisional_hits, self.provisional_window_s = provisional_hits, provisional_window_s
+        self.provisional_iou, self.provisional_refresh = provisional_iou, provisional_refresh
+        self.pending = []
+        # Bridge 1-px breaks in thin, distant hoop rims so one hoop stays one blob
+        # (k x k close on the window mask, goal labels only; 0 or 1 disables it). The
+        # close only picks the component; box and centre-line height are measured on the
+        # unclosed colour pixels of that component, so closing never inflates a hoop.
+        if (not isinstance(goal_close, int) or isinstance(goal_close, bool)
+                or not 0 <= goal_close <= MAX_GOAL_CLOSE):
+            raise ValueError(f"goal_close must be an integer kernel size from 0 to {MAX_GOAL_CLOSE}")
+        self.goal_close = goal_close
+        self._goal_kernel = np.ones((goal_close, goal_close), np.uint8) if goal_close > 1 else None
+        # Horizontal focal length (px) for yaw-rate prediction; the uncalibrated lens
+        # model's equidistant f maps angle to radius linearly, so it holds off axis too.
+        self.fx_px = (float(LensModel.ideal_equidistant(width, height).K[0, 0])
+                      if fx_px is None else _focal_length(fx_px))
         # A hit this far (x target size) from the predicted centre may be a different
         # same-colour object: keep tracking, but require a new full-search confirmation
         # before Mission treats the track as followed (see Mission.freshness).
@@ -113,10 +154,11 @@ class ColorTracker:
 
     def clear(self):
         self.tracks = []
+        self.pending = []
 
-    def _window(self, track, dt):
+    def _window(self, track, dt, du=0.0):
         cx, cy = center(track.box)
-        cx, cy = cx + track.velocity[0] * dt, cy + track.velocity[1] * dt
+        cx, cy = cx + track.velocity[0] * dt + du, cy + track.velocity[1] * dt
         w, h = track.box[2] - track.box[0], track.box[3] - track.box[1]
         # Search wider after misses so a fast or late-confirmed target is re-found.
         half = max(self.min_window, self.window_scale * max(w, h) * (1 + 0.5 * track.misses)) / 2
@@ -129,13 +171,25 @@ class ColorTracker:
         x1, y1, x2, y2 = window
         if x2 - x1 < 2 or y2 - y1 < 2:
             return None
-        patch = source[y1:y2, x1:x2]
+        close = self._goal_kernel is not None and label in GOAL_LABELS
+        # Close over a halo of real neighbouring pixels so the window edge never acts as
+        # a neutral border that pulls a rim outward; only the frame edge remains.
+        pad = 2 * (self.goal_close // 2) if close else 0
+        hx1, hy1 = max(0, x1 - pad), max(0, y1 - pad)
+        hx2, hy2 = min(self.width, x2 + pad), min(self.height, y2 + pad)
+        patch = source[hy1:hy2, hx1:hx2]
         if not is_hsv:
             patch = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
         ranges = TRACK_HSV[label]
-        mask = cv2.inRange(patch, *ranges[0])
+        raw = cv2.inRange(patch, *ranges[0])
         for lo, hi in ranges[1:]:
-            mask |= cv2.inRange(patch, lo, hi)
+            raw |= cv2.inRange(patch, lo, hi)
+        if close:
+            closed = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, self._goal_kernel)
+            inner = (slice(y1 - hy1, y2 - hy1), slice(x1 - hx1, x2 - hx1))
+            raw, mask = raw[inner], closed[inner]
+        else:
+            mask = raw
         count, components, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
         best, best_dist2 = None, None
         px, py = predicted
@@ -155,20 +209,50 @@ class ColorTracker:
             return None
         self._hit_distance = float(math.sqrt(best_dist2))
         bx, by, bw, bh = stats[best, :4]
-        mid, band = int(bx + bw // 2), max(1, round(0.05 * bw))
-        rows = np.flatnonzero(np.any(components[by:by+bh, max(0, mid-band):mid+band+1] == best, axis=1))
+        if close:
+            # Measure only the original colour pixels of the chosen closed component.
+            sub = (slice(by, by + bh), slice(bx, bx + bw))
+            support = (components[sub] == best) & (raw[sub] > 0)
+            rows, cols = np.flatnonzero(support.any(axis=1)), np.flatnonzero(support.any(axis=0))
+            if not len(rows):
+                return None
+            bx, by = int(bx + cols[0]), int(by + rows[0])
+            bw, bh = int(cols[-1] - cols[0]) + 1, int(rows[-1] - rows[0]) + 1
+            mid, band = int(bx + bw // 2), max(1, round(0.05 * bw))
+            sub = (slice(by, by + bh), slice(max(0, mid - band), mid + band + 1))
+            in_band = (components[sub] == best) & (raw[sub] > 0)
+        else:
+            mid, band = int(bx + bw // 2), max(1, round(0.05 * bw))
+            in_band = components[by:by+bh, max(0, mid-band):mid+band+1] == best
+        rows = np.flatnonzero(np.any(in_band, axis=1))
         self._center_h = float(rows[-1] - rows[0] + 1) if len(rows) else float(bh)
         return [float(x1 + bx), float(y1 + by), float(x1 + bx + bw), float(y1 + by + bh)]
 
-    def update(self, rgb, now):
-        """Follow every track into this frame with a cheap color check."""
+    def update(self, rgb, now, yaw_rate_rad_s=0.0, fx_px=None):
+        """Follow every track into this frame with a cheap color check.
+
+        `yaw_rate_rad_s` (optional gyro, positive = nose turning right) predicts the
+        horizontal image shift du = -fx * yaw_rate * dt the turn adds to every track, so
+        the search window leads the target during a yaw. Track velocity stays the
+        target's own image motion. `fx_px` overrides the tracker's focal length.
+        """
         if rgb.shape[:2] != (self.height, self.width):
             raise ValueError("Frame size does not match the tracker")
+        # Validate everything before any tracker state changes.
+        yaw_rate_rad_s = float(yaw_rate_rad_s)
+        if not math.isfinite(yaw_rate_rad_s):
+            raise ValueError("yaw_rate_rad_s must be finite")
+        if not math.isfinite(now):
+            raise ValueError("now must be finite")
+        fx = self.fx_px if fx_px is None else _focal_length(fx_px)
         dt = 0.0 if self.last_update is None else max(0.0, now - self.last_update)
+        du = -fx * yaw_rate_rad_s * dt if yaw_rate_rad_s else 0.0
+        if not (math.isfinite(dt) and math.isfinite(du)):
+            raise ValueError("Yaw displacement must be finite")
         self.last_update = now
         if not self.tracks:
             return []
-        windows = [self._window(track, dt) for track in self.tracks]
+        windows = [self._window(track, dt, du) for track in self.tracks]
         roi_area = sum(max(0, w[0][2] - w[0][0]) * max(0, w[0][3] - w[0][1]) for w in windows)
         use_full_hsv = roi_area >= 0.5 * self.width * self.height
         source = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV) if use_full_hsv else rgb
@@ -182,7 +266,7 @@ class ColorTracker:
             if box is None:
                 track.misses += 1
                 track.last_miss = now
-                dx, dy = track.velocity[0] * dt, track.velocity[1] * dt
+                dx, dy = track.velocity[0] * dt + du, track.velocity[1] * dt
                 track.box = [track.box[0] + dx, track.box[1] + dy, track.box[2] + dx, track.box[3] + dy]
             else:
                 track.center_h = self._center_h
@@ -191,7 +275,8 @@ class ColorTracker:
                 if dt > 0:
                     (ox, oy), (nx, ny) = center(track.box), center(box)
                     a = self.alpha
-                    track.velocity = (a * (nx - ox) / dt + (1 - a) * track.velocity[0],
+                    # Remove the predicted yaw shift: velocity is the target's own motion.
+                    track.velocity = (a * (nx - ox - du) / dt + (1 - a) * track.velocity[0],
                                       a * (ny - oy) / dt + (1 - a) * track.velocity[1])
                 track.box, track.seen, track.misses = box, now, 0
             track.history.append((now, list(track.box)))
@@ -200,54 +285,95 @@ class ColorTracker:
         self.tracks = kept
         return self.tracks
 
+    def _associate(self, det, frame_time, claimed, tracks=None):
+        """(track, overlap, distance) for the best unclaimed same-target match, else None."""
+        det_size = side(det["box"])
+        dx, dy = center(det["box"])
+        best, best_iou, best_distance = None, -1.0, float("inf")
+        for track in self.tracks if tracks is None else tracks:
+            if not same_target(track.label, det["label"]) or track.id in claimed:
+                continue
+            then = track.box_at(frame_time)
+            overlap = iou(then, det["box"])
+            tx, ty = center(then)
+            distance = np.hypot(tx - dx, ty - dy)
+            if overlap < 0.1 and distance > det_size:
+                continue
+            if (overlap, -distance) > (best_iou, -best_distance):
+                best, best_iou, best_distance = track, overlap, distance
+        return None if best is None else (best, best_iou, best_distance)
+
+    def _apply(self, best, best_iou, best_distance, det, frame_time, now):
+        """Fold one measured detection into the track it was associated with."""
+        if frame_time < best.confirmed:
+            return  # A newer search result already confirmed or corrected this track.
+        det_size = side(det["box"])
+        # A newer full search may revise a goal's shape; one hoop keeps one track.
+        orientation = det.get("triangle_point_down")
+        if best.label != det["label"] or orientation is not None:
+            best.triangle_point_down = orientation
+        best.label = det["label"]
+        # Compare width and height separately: a box can swell along one axis only.
+        ratio = max(max(a, b) / max(min(a, b), 1)
+                    for a, b in zip(dims(best.box_at(frame_time)), dims(det["box"])))
+        consistent = (ratio <= self.max_size_ratio
+                      and (best_iou >= self.min_match_iou
+                           or (det_size < 12 and best_distance <= 0.5 * det_size)))
+        if consistent:
+            # Keep the fresher color box only when historical geometry agrees.
+            best.confirmed = frame_time
+        else:
+            # The classifier wins; motion from the drifting color track is unsafe.
+            best.box = [float(v) for v in det["box"]]
+            best.velocity, best.misses = (0.0, 0.0), 1
+            best.follow_start = now
+            best.confirmed = frame_time
+            best.history.append((now, list(best.box)))
+        best.confirmed_wh = dims(det["box"])
+        best.score = float(det.get("score", best.score))
+
     def merge(self, detections, frame_time, now):
-        """Fold in full-search detections made on the frame captured at `frame_time`."""
+        """Fold in full-search detections made on the frame captured at `frame_time`.
+
+        Rows carrying a `track_id` (ROI confirmation or a protected full-scan slot)
+        confirm only that track and never start a new one. Rows with
+        `geometry_measured=False` (a fallback crop classified around the track's own
+        box) only refresh the confirmation time of a track that is still holding its
+        live colour blob; its box and confirmed size stay as last measured.
+        """
+        strong = [d for d in detections if not d.get("provisional")]
+        weak = [d for d in detections if d.get("provisional")] if self.provisional_hits else []
+        bound = [d for d in strong if d.get("track_id") is not None]
+        strong = [d for d in strong if d.get("track_id") is None]
         unmatched = []
         claimed = set()
-        for det in sorted(detections, key=lambda d: -d.get("score", 0.0)):
-            det_size = side(det["box"])
-            dx, dy = center(det["box"])
-            best, best_iou, best_distance = None, -1.0, float("inf")
-            for track in self.tracks:
-                if not same_target(track.label, det["label"]) or track.id in claimed:
-                    continue
-                then = track.box_at(frame_time)
-                overlap = iou(then, det["box"])
-                tx, ty = center(then)
-                distance = np.hypot(tx - dx, ty - dy)
-                if overlap < 0.1 and distance > det_size:
-                    continue
-                if (overlap, -distance) > (best_iou, -best_distance):
-                    best, best_iou, best_distance = track, overlap, distance
-            if best is None:
+        by_score = lambda d: -d.get("score", 0.0)  # noqa: E731
+        for det in sorted(strong, key=by_score):
+            if det.get("geometry_measured") is False:
+                continue  # Unmeasured evidence without its originating track is meaningless.
+            match = self._associate(det, frame_time, claimed)
+            if match is None:
                 unmatched.append(det)
                 continue
-            claimed.add(best.id)
-            if frame_time < best.confirmed:
-                continue  # A newer search result already confirmed or corrected this track.
-            # A newer full search may revise a goal's shape; one hoop keeps one track.
-            orientation = det.get("triangle_point_down")
-            if best.label != det["label"] or orientation is not None:
-                best.triangle_point_down = orientation
-            best.label = det["label"]
-            # Compare width and height separately: a box can swell along one axis only.
-            ratio = max(max(a, b) / max(min(a, b), 1)
-                        for a, b in zip(dims(best.box_at(frame_time)), dims(det["box"])))
-            consistent = (ratio <= self.max_size_ratio
-                          and (best_iou >= self.min_match_iou
-                               or (det_size < 12 and best_distance <= 0.5 * det_size)))
-            if consistent:
-                # Keep the fresher color box only when historical geometry agrees.
-                best.confirmed = frame_time
-            else:
-                # The classifier wins; motion from the drifting color track is unsafe.
-                best.box = [float(v) for v in det["box"]]
-                best.velocity, best.misses = (0.0, 0.0), 1
-                best.follow_start = now
-                best.confirmed = frame_time
-                best.history.append((now, list(best.box)))
-            best.confirmed_wh = dims(det["box"])
-            best.score = float(det.get("score", best.score))
+            claimed.add(match[0].id)
+            self._apply(*match, det, frame_time, now)
+        for det in sorted(bound, key=by_score):
+            track = next((t for t in self.tracks if t.id == det["track_id"]), None)
+            if track is None or track.id in claimed:
+                continue
+            if det.get("geometry_measured") is False:
+                if (same_target(track.label, det["label"]) and track.misses == 0
+                        and track.confirmed <= frame_time <= track.seen):
+                    claimed.add(track.id)
+                    track.confirmed = frame_time
+                    track.score = float(det.get("score", track.score))
+                continue
+            match = self._associate(det, frame_time, claimed, (track,))
+            if match is not None:
+                claimed.add(track.id)
+                self._apply(*match, det, frame_time, now)
+        if weak:
+            unmatched += self._provisional(weak, frame_time, now, claimed)
         for det in unmatched:
             if len(self.tracks) >= self.max_tracks:
                 break
@@ -262,6 +388,56 @@ class ColorTracker:
             self.next_id += 1
         self._drop_duplicates()
         return self.tracks
+
+    def _matches(self, det, box):
+        overlap = iou(box, det["box"])
+        (tx, ty), (dx, dy) = center(box), center(det["box"])
+        size = max(side(det["box"]), 1.0)
+        return overlap >= self.provisional_iou or np.hypot(tx - dx, ty - dy) <= 0.5 * size
+
+    def _provisional(self, weak, frame_time, now, claimed):
+        """Apply weak evidence; returns the detections the hysteresis promoted to new tracks.
+
+        With refresh on, a weak detection that associates with an unclaimed track
+        updates that track. Otherwise one that lies on a track is ignored (refresh off)
+        or, when its track was already claimed by stronger evidence, must pass the
+        hysteresis like any unmatched weak detection. Pending hits expire once the
+        first hit is more than `provisional_window_s` older than the current frame.
+        """
+        self.pending = [p for p in self.pending if frame_time - p["first"] <= self.provisional_window_s]
+        promoted = []
+        for det in sorted(weak, key=lambda d: -d.get("score", 0.0)):
+            if det.get("geometry_measured") is False:
+                continue
+            det = {k: v for k, v in det.items() if k != "provisional"}
+            bound = det.get("track_id")
+            tracks = [t for t in self.tracks if bound is None or t.id == bound]
+            if self.provisional_refresh:
+                match = self._associate(det, frame_time, claimed, tracks)
+                if match is not None:
+                    claimed.add(match[0].id)
+                    self._apply(*match, det, frame_time, now)
+                    continue
+            elif self._associate(det, frame_time, set(), tracks) is not None:
+                continue  # On a track: weak evidence neither refreshes it nor starts another.
+            if bound is not None:
+                continue  # Confirmation evidence never starts a track.
+            match = next((p for p in self.pending if p["label"] == det["label"]
+                          and p["last"] < frame_time and self._matches(det, p["box"])), None)
+            if match is None and self.provisional_hits <= 1:
+                promoted.append(det)
+                continue
+            if match is None:
+                if not any(p["label"] == det["label"] and p["last"] == frame_time
+                           and self._matches(det, p["box"]) for p in self.pending):
+                    self.pending.append(dict(label=det["label"], box=list(det["box"]),
+                                             first=frame_time, last=frame_time, hits=1))
+                continue
+            match.update(box=list(det["box"]), last=frame_time, hits=match["hits"] + 1)
+            if match["hits"] >= self.provisional_hits:
+                self.pending.remove(match)
+                promoted.append(det)
+        return promoted
 
     def _drop_duplicates(self):
         kept = []

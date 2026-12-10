@@ -5,17 +5,32 @@ API contract: tensorflow/lite/core/c/c_api.h. One input and one output only.
 """
 
 import ctypes as ct
-from ctypes.util import find_library
 import os
-from pathlib import Path
 import platform
 import struct
+from ctypes.util import find_library
+from pathlib import Path
 
 import numpy as np
 
 
 class Quantization(ct.Structure):
     _fields_ = [("scale", ct.c_float), ("zero_point", ct.c_int32)]
+
+
+class _XNNPackOptions220(ct.Structure):
+    """TfLiteXNNPackDelegateOptions from the v2.20.0 delegate header."""
+
+    _fields_ = [
+        ("num_threads", ct.c_int32),
+        ("runtime_flags", ct.c_uint32),
+        ("flags", ct.c_uint32),
+        ("weights_cache", ct.c_void_p),
+        ("handle_variable_ops", ct.c_bool),
+        ("weight_cache_file_path", ct.c_char_p),
+        ("weight_cache_file_descriptor", ct.c_int),
+        ("weight_cache_provider", ct.c_void_p),
+    ]
 
 
 MAX_THREADS = 8
@@ -55,6 +70,10 @@ def default_library(machine=None, pointer_bytes=None):
 def resolve_library():
     return (os.environ.get("DTR_TFLITE_LIBRARY") or find_library("tensorflow-lite")
             or default_library())
+
+
+def _load_library(candidate):
+    return ct.CDLL(candidate)
 
 
 class _DlInfo(ct.Structure):
@@ -124,11 +143,16 @@ def loaded_library_path(lib, candidate, symbol="TfLiteVersion"):
 class Interpreter:
     def __init__(self, model_path, num_threads=1):
         num_threads = validate_threads(num_threads)
+        xnnpack = os.environ.get("DTR_TFLITE_XNNPACK", "")
+        if xnnpack not in ("", "0", "1"):
+            raise ValueError(f"DTR_TFLITE_XNNPACK must be 0 or 1, got {xnnpack!r}")
         candidate = resolve_library()
         self.num_threads = num_threads
-        self.lib = ct.CDLL(candidate)
+        self.xnnpack = xnnpack == "1"
+        self.lib = _load_library(candidate)
         self.library_path = loaded_library_path(self.lib, candidate)
-        self._model = self._options = self._interpreter = None
+        self._model = self._options = self._interpreter = self._delegate = None
+        self._clear_tensors()
         definitions = {
             "TfLiteVersion": (ct.c_char_p, []),
             "TfLiteModelCreateFromFile": (ct.c_void_p, [ct.c_char_p]),
@@ -155,6 +179,9 @@ class Interpreter:
         for name, (result, arguments) in definitions.items():
             fn = getattr(self.lib, name)
             fn.restype, fn.argtypes = result, arguments
+        self._tensor_data = getattr(self.lib, "TfLiteTensorData", None)
+        if self._tensor_data is not None:
+            self._tensor_data.restype, self._tensor_data.argtypes = ct.c_void_p, [ct.c_void_p]
         self.version = self.lib.TfLiteVersion().decode()
         try:
             self._model = self.lib.TfLiteModelCreateFromFile(os.fsencode(Path(model_path)))
@@ -162,6 +189,8 @@ class Interpreter:
             if not self._model or not self._options:
                 raise RuntimeError("Native TFLite could not load model/options")
             self.lib.TfLiteInterpreterOptionsSetNumThreads(self._options, num_threads)
+            if self.xnnpack:
+                self._add_xnnpack()
             self._interpreter = self.lib.TfLiteInterpreterCreate(self._model, self._options)
             if not self._interpreter:
                 raise RuntimeError("Native TFLite could not create interpreter")
@@ -169,20 +198,58 @@ class Interpreter:
             self.close()
             raise
 
+    def _add_xnnpack(self):
+        if self.version != "2.20.0":
+            raise RuntimeError("DTR_TFLITE_XNNPACK requires the TFLite 2.20.0 options ABI")
+        definitions = {
+            "TfLiteXNNPackDelegateOptionsDefault": (_XNNPackOptions220, []),
+            "TfLiteXNNPackDelegateCreate": (ct.c_void_p, [ct.POINTER(_XNNPackOptions220)]),
+            "TfLiteXNNPackDelegateDelete": (None, [ct.c_void_p]),
+            "TfLiteInterpreterOptionsAddDelegate": (None, [ct.c_void_p, ct.c_void_p]),
+        }
+        for name, (result, arguments) in definitions.items():
+            fn = getattr(self.lib, name, None)
+            if fn is None:
+                raise RuntimeError(f"DTR_TFLITE_XNNPACK requires native export {name}")
+            fn.restype, fn.argtypes = result, arguments
+        options = self.lib.TfLiteXNNPackDelegateOptionsDefault()
+        options.num_threads = self.num_threads
+        self._delegate = self.lib.TfLiteXNNPackDelegateCreate(ct.byref(options))
+        if not self._delegate:
+            raise RuntimeError("Native TFLite could not create the XNNPACK delegate")
+        self.lib.TfLiteInterpreterOptionsAddDelegate(self._options, self._delegate)
+
     @staticmethod
     def _check(status):
         if status != 0:
             raise RuntimeError(f"Native TFLite operation failed: {status}")
 
+    def _clear_tensors(self):
+        self._tensors = []
+        self._tensor_layouts = ()
+        self._details = []
+
+    def _require_open(self):
+        if not self._interpreter:
+            raise RuntimeError("Native TFLite interpreter is closed")
+
+    def _require_allocated(self):
+        self._require_open()
+        if not self._tensor_layouts:
+            raise RuntimeError("Native TFLite tensors are not allocated")
+
     def allocate_tensors(self):
+        self._require_open()
+        self._clear_tensors()
         self._check(self.lib.TfLiteInterpreterAllocateTensors(self._interpreter))
         if (self.lib.TfLiteInterpreterGetInputTensorCount(self._interpreter) != 1
                 or self.lib.TfLiteInterpreterGetOutputTensorCount(self._interpreter) != 1):
             raise ValueError("Native adapter requires exactly one input and one output")
-        self._tensors = [self.lib.TfLiteInterpreterGetInputTensor(self._interpreter, 0),
-                         self.lib.TfLiteInterpreterGetOutputTensor(self._interpreter, 0)]
-        self._details = []
-        for index, tensor in enumerate(self._tensors):
+        tensors = [self.lib.TfLiteInterpreterGetInputTensor(self._interpreter, 0),
+                   self.lib.TfLiteInterpreterGetOutputTensor(self._interpreter, 0)]
+        details = []
+        layouts = []
+        for index, tensor in enumerate(tensors):
             kind = self.lib.TfLiteTensorType(tensor) if tensor else None
             if kind not in (9, 1):  # kTfLiteInt8, kTfLiteFloat32
                 raise ValueError("Native adapter supports INT8 or FP32 tensors only")
@@ -192,47 +259,82 @@ class Interpreter:
                 raise ValueError("Invalid tensor rank")
             shape = np.array([self.lib.TfLiteTensorDim(tensor, d) for d in range(rank)])
             quant = self.lib.TfLiteTensorQuantizationParams(tensor)
-            if (np.any(shape <= 0) or int(np.prod(shape))*np.dtype(dtype).itemsize != self.lib.TfLiteTensorByteSize(tensor)
+            nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+            if (np.any(shape <= 0) or nbytes != self.lib.TfLiteTensorByteSize(tensor)
                     or (kind == 9 and (not np.isfinite(quant.scale) or quant.scale <= 0))):
                 raise ValueError("Invalid tensor shape/quantization")
-            self._details.append(dict(index=index, shape=shape, dtype=dtype,
-                                      quantization=(quant.scale, quant.zero_point)))
-        self._input_shape = tuple(int(d) for d in self._details[0]["shape"])
-        self._input_dtype = self._details[0]["dtype"]
+            details.append(dict(index=index, shape=shape, dtype=dtype,
+                                quantization=(quant.scale, quant.zero_point)))
+            layouts.append((tuple(map(int, shape)), dtype, ct.c_ubyte * nbytes))
+        self._tensors = tensors
+        self._details = details
+        self._tensor_layouts = tuple(layouts)
+
+    def _tensor_view(self, index):
+        """Borrow CPU memory until the next invoke, allocation or close.
+
+        Predictor consumes input views before invoking and obtains output views afterward.
+        The view pins the interpreter against GC. The caller must honor the borrow lifetime.
+        Public get_tensor still returns an independent array.
+        """
+        self._require_allocated()
+        if self._tensor_data is None:
+            return None
+        shape, dtype, layout = self._tensor_layouts[index]
+        get_tensor = (self.lib.TfLiteInterpreterGetInputTensor if index == 0
+                      else self.lib.TfLiteInterpreterGetOutputTensor)
+        tensor = get_tensor(self._interpreter, 0)
+        if not tensor or self.lib.TfLiteTensorByteSize(tensor) != ct.sizeof(layout):
+            raise RuntimeError("Native TFLite tensor storage changed")
+        address = self._tensor_data(tensor)
+        if not address:
+            # CopyFromBuffer/CopyToBuffer use the same data pointer.
+            raise RuntimeError("Native TFLite tensor has no CPU buffer")
+        storage = layout.from_address(address)
+        storage._owner = self
+        view = np.ndarray(shape, dtype=dtype, buffer=storage)
+        if index == 1:
+            view.flags.writeable = False
+        return view
 
     def get_input_details(self):
+        self._require_allocated()
         return [self._details[0]]
 
     def get_output_details(self):
+        self._require_allocated()
         return [self._details[1]]
 
     def set_tensor(self, index, values):
-        try:
-            dtype = self._input_dtype
-            shape = self._input_shape
-        except AttributeError:
-            dtype = self._details[0]["dtype"]
-            shape = tuple(self._details[0]["shape"])
-            self._input_dtype, self._input_shape = dtype, shape
+        self._require_allocated()
+        shape, dtype, _ = self._tensor_layouts[0]
         if index != 0 or values.dtype != dtype or values.shape != shape:
             raise ValueError("Native input shape/type/index mismatch")
         if not values.flags.c_contiguous:
             values = np.ascontiguousarray(values)
-        self._check(self.lib.TfLiteTensorCopyFromBuffer(self._tensors[0], values.ctypes.data, values.nbytes))
+        self._check(self.lib.TfLiteTensorCopyFromBuffer(
+            self._tensors[0], values.ctypes.data, values.nbytes,
+        ))
 
     def invoke(self):
+        self._require_allocated()
         self._check(self.lib.TfLiteInterpreterInvoke(self._interpreter))
 
     def get_tensor(self, index):
+        self._require_allocated()
         if index != 1:
             raise ValueError("Invalid native output index")
         values = np.empty(self._details[1]["shape"], dtype=self._details[1]["dtype"])
-        self._check(self.lib.TfLiteTensorCopyToBuffer(self._tensors[1], values.ctypes.data, values.nbytes))
+        self._check(self.lib.TfLiteTensorCopyToBuffer(
+            self._tensors[1], values.ctypes.data, values.nbytes,
+        ))
         return values
 
     def close(self):
+        self._clear_tensors()
         for field, deleter in [("_interpreter", "TfLiteInterpreterDelete"),
                                ("_options", "TfLiteInterpreterOptionsDelete"),
+                               ("_delegate", "TfLiteXNNPackDelegateDelete"),
                                ("_model", "TfLiteModelDelete")]:
             pointer = getattr(self, field, None)
             if pointer:
