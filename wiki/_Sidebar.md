@@ -1,6 +1,7 @@
 ### D-SHIFT
 
 - [[Home|Home]]
+- [First lab · No hardware required](https://github.com/CaswellRyder/D-SHIFT/blob/main/docs/FIRST_LAB.md)
 - [[Semester Evolution and Performance|Semester-Evolution-and-Performance]]
 
 **System**

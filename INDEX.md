@@ -3,6 +3,7 @@
 | Page | Contents |
 | --- | --- |
 | [README](README.md) | Project overview, quick start and software checks |
+| [First lab](docs/FIRST_LAB.md) | Verify the models and experiment with simulated buoyancy on a laptop |
 | [Software guide](DOCUMENTATION.md) | Runtime interfaces, capture and data handling |
 | [Documentation](docs/) | Setup, architecture and integration guides |
 | [Wiki home](wiki/Home.md) | Capstone reference, also on the [GitHub Wiki](https://github.com/CaswellRyder/d-shift/wiki) |

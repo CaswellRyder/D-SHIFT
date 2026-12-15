@@ -38,6 +38,10 @@ or the D9 cutoff.
   Pi), slave `0x42`, 100 kHz, SDA on XIAO `D4` (`GPIO5`), SCL on `D5`
   (`GPIO6`), CRC-8 poly `0x07` over bytes 0..22. `E3` reports software mode,
   owner, and ack. It does not measure ESC current, PWM at the motor, or RPM.
+- The Pi can also write a 24-byte `E4` diagnostic request. The next read
+  returns `E5` (revision 1) with the firmware profile, output readiness,
+  fault flags, IMU data, arming state, uptime and four motor commands. These
+  use the same CRC as `E3`. Dry-run builds simulate the outputs.
 - Replay or simulation `E2` frames (`source` `S`) are logged and do not move
   motors.
 
@@ -55,9 +59,13 @@ or the D9 cutoff.
 | D6 / D7 | 43 / 44 | BNO055 UART, 115200 8N1. Tie `PS1` to 3V. If TX and RX are swapped, the driver alternates pins on retry. |
 | D9 | 8 | Enable switch to GND. Open is cutoff. |
 
-3D ESC pulses are 50 Hz, neutral 1500 us, capped at 1500 +/- 150 us. IMUPLUS
-gyro damping is used in AUTO when the UART sample is valid. If the IMU is
-absent, AUTO falls back to the vision yaw-rate term and still flies.
+The default 3D ESC mapping runs at 50 Hz with 1500 us neutral and a
+500 us half-span (1000 to 2000 us). In 1D mode, idle is 1000 us and the
+maximum is 2000 us. These are the limits of the firmware mapping. Actual
+commands depend on the mixer and output conditioning.
+
+AUTO uses IMUPLUS gyro damping when the UART sample is valid. If the IMU
+is absent, the controller falls back to the vision yaw-rate term.
 
 ## Autonomous body commands
 

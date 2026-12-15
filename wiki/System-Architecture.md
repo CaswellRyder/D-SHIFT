@@ -40,6 +40,8 @@ flowchart LR
     IMU["BNO055<br/>UART 115200, IMUPLUS"] --> GUI
     LINK -- "I2C v2 @ 0x42<br/>E1 + E2 every 50 ms" --> ARB
     ARB -- "E3 status" --> LINK
+    LINK -- "E4 diagnostic request" --> ARB
+    ARB -- "E5 diagnostics" --> LINK
     HAL --> ESC["4x 3D ESCs<br/>lift / yaw / forward / capture"]
     D9["D9 enable switch"] --> ARB
     LAPTOP["Laptop 3D Flight Console<br/>laptop-link, http://127.0.0.1:8782"] <-- "UDP v5, HMAC-SHA256" --> LINK
@@ -55,8 +57,13 @@ flowchart LR
 | Laptop to Pi | UDP v5 | Poll, Manual, Mission, Safety, Mode packets | Browser input sampled at up to 10 Hz |
 | Pi to ESP32 | I2C v2 | `E1` (mode, epoch, arming flags, manual axes) and `E2` (live vision guidance, `source='V'`) | Every 50 ms |
 | ESP32 to Pi | I2C v2 | `E3` (actual mode, owner, ack, freshness and safety flags) | Read back every cycle |
-| ESP32 to ESCs | PWM | Four pulse widths, `1350..1650 us` | 50 Hz |
+| Pi to ESP32 and back | I2C v2 | `E4` request and `E5` firmware, IMU and output diagnostics | Normally every 500 ms |
+| ESP32 to ESCs | PWM | Four pulse widths, `1000..2000 us` with `1500 us` neutral in 3D mode | 50 Hz |
 | BNO055 to ESP32 | UART | Gyro and Euler burst (12 bytes from `0x14`) | Polled at 50 Hz |
+
+The camera preview follows a separate HTTP path. The laptop requests a JPEG
+from the Pi portal, which reads the camera lab snapshot. The target map uses
+telemetry, so it can update while the camera preview is unavailable.
 
 ## Timing budget
 

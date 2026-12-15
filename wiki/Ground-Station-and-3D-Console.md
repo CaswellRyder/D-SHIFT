@@ -3,7 +3,8 @@
 The operator flies from a laptop joined to the Pi's own Wi-Fi network. Two Go programs
 carry every command: `laptop-link` on the laptop and `pi-link` on the Pi. The browser
 console talks only to `laptop-link` on loopback, and `laptop-link` talks to `pi-link`
-over an authenticated UDP protocol. Nothing in the browser can reach the Pi directly.
+over authenticated UDP for commands and telemetry. Camera preview uses separate
+HTTP requests through the laptop station and Pi portal.
 
 Sources: `network/protocol/`, `network/pibridge/`, `network/laptop/`,
 `network/cmd/{pi-link,laptop-link,linkctl}`, `network/laptop/web/`.
@@ -12,6 +13,7 @@ Sources: `network/protocol/`, `network/pibridge/`, `network/laptop/`,
 flowchart LR
     B["Browser console<br/>http://127.0.0.1:8782"] -- "loopback JSON API" --> L["laptop-link"]
     L -- "UDP v5, port 47110<br/>HMAC-SHA256" --> P["pi-link<br/>192.168.50.1"]
+    L -- "HTTP snapshot on request" --> P
     P -- "HTTP loopback :8771" --> V["pi_flight_lab.py<br/>vision + mission"]
     P -- "I2C v2, 0x42" --> E["XIAO ESP32-S3"]
 ```
@@ -147,16 +149,19 @@ The page is plain HTML, CSS and JavaScript served by `laptop-link`
 (`index.html`, `app.js`, `manual.js`, `mode.js`, `spatial.js`). Readings that are
 missing or stale are shown as unavailable instead of keeping old values.
 
-### Start-up strip
+### Where to start
 
-The header lists the three steps the operator follows:
+| Tab | What to look for |
+| --- | --- |
+| **Check** | Connection, camera and controller status. **Next step** explains what needs attention. |
+| **Test** | Link checks, camera preview, IMU turn check and individual motor tests. |
+| **Fly** | Goal color, mode, keyboard controls, target map and mission timeline. |
+| **Captures** | Record a raw take on the Pi and review it on a configured laptop. |
 
-1. Join **DTR-Drone-Bench** and pick **Yellow Goal** or **Orange Goal**.
-2. Click **Resume**. With an ESP32 attached: close `D9`, tick **Enable controls**, hold
-   **Arm** for 2 s.
-3. Click **Autonomous**. **Space** or **E-stop** takes over at any time.
-
-A pill in the header reads "Bench only · No motor ACK" until a real ESP32 answers.
+The camera lab starts with yellow selected. Confirm the assigned goal on
+**Fly**. The **Keyboard control** switch enables the manual controls.
+See [[Bench Testing and Verification|Bench-Testing-and-Verification]] for
+the separate hardware checkout.
 
 ### Mode and goal
 
@@ -166,29 +171,29 @@ A pill in the header reads "Bench only · No motor ACK" until a real ESP32 answe
   attached ESP32 is not armed. With an ESP32 attached, only the ESP32's own mode
   report confirms Autonomous. During AUTO the Manual button becomes
   **Take Over · Manual (Space)**.
-- **Yellow Goal / Orange Goal** switcher. This is the scoring color sent to the
+- **Yellow goal / Orange goal** switcher. This is the scoring color sent to the
   mission. The color flips at halftime, so it is changed here, not in code.
 
 ### Safety rail
 
 | Control | Key | Effect |
 | --- | --- | --- |
-| Pause | `Esc` | Motors ramp to neutral and the vehicle holds. It does not hold altitude or position. |
+| Pause | `Esc` | The controller disarms and ramps outputs toward neutral. There is no altitude or position hold. |
 | E-stop | | All motors off at once; latched until **Reset E-stop** |
 | Resume | | Leaves pause at a new epoch |
 | Reset E-stop | | Clears the latch into PAUSE |
-| Disarm | | Motors stop; arming again needs a new 2 s hold |
-| Hold to arm / deadman | `Space` | Hold 2 s at neutral to arm; keep held while flying manually. Pressing it in AUTO takes over. |
+| Disarm | | Motors stop. Arming again needs a new 2 s hold. |
+| Hold to arm and fly | `Space` | Hold 2 s at neutral to arm. Keep held while flying manually. Pressing it in AUTO takes over. |
 
-The page footnote is blunt about limits: ESP32 status reports receipt and arming, not
-measured motor motion, so the vehicle also needs an independent power disconnect.
+ESP32 status reports receipt and arming. Motor movement requires independent
+verification. The vehicle also needs a separate power disconnect.
 
 ### Manual pad
 
 | Keys | Axis |
 | --- | --- |
 | `W` / `S` | Forward / back |
-| `A` / `D` | Left / right |
+| `A` / `D` | Left / right input. The four-fan mixer adds this to yaw, so these keys turn the blimp. |
 | `Q` / `E` | Yaw left / right |
 | `R` / `F` | Up / down |
 | `Z` / `X` | Capture suction / score blow (front fan, with deadman held) |
@@ -218,23 +223,28 @@ The mission banner and six-step strip follow the Pi's mission state:
 | 5 | Seek Goal |
 | 6 | Score |
 
-**Caught** and **Scored** counters sit beside the banner. After a score the banner
-reads "GOAL SCORED! Hunting next balloon" and the strip goes back to Search. A timeline
-under the map keeps the last 60 mission and capture events.
+The **Caught** counter increments when the phase changes from balloon to
+goal. **Scored** increments on the return to balloon. These transitions
+cannot verify a physical capture or a referee's score. The timeline below
+the map keeps the last 60 mission and capture events.
 
-### Telemetry panel
+### Camera and controller diagnostics
 
-Two lists. **Flight and mode** covers the Pi mode, whether AUTO is active, ESP32
-flags (capture fan, switch cycle needed, failsafe), battery, I2C bus errors,
-controller status and manual input age. **Autonomous vision guidance** covers source
-readiness, frame age, phase and goal color, vision intent, fan request, target label,
-yaw, elevation, travel, FPS, Pi CPU temperature, lens and mount calibration state,
-and the health of both journals.
+Under **Test**, choose **Take snapshot** for one JPEG or **Live view (2 fps)**
+for repeated snapshots. The browser requests `/api/camera.jpg` on the
+laptop. The station reads `/camera.jpg` on the Pi portal, backed by
+`/api/snapshot.jpg` on the camera lab. The December 10 local kit lacks
+that last route. Telemetry and the map can still work.
+
+The Pi uses `E4` to request `E5` diagnostics from the ESP32. This reports the
+firmware profile, output readiness, IMU state, arming progress and four signed
+motor commands. Dry-run outputs are simulated. See
+[[Autonomous Flight Control|Autonomous-Flight-Control]] for the wire format.
 
 ## Capture and review
 
-The lower panel records **raw** frames on the Pi for later labelling. There is no live
-camera preview in the console.
+**Captures** records raw frames separately from the camera preview.
+Transfer and processing require a laptop configured for capture review.
 
 1. Set the Pi lab phase (balloon or goal) and goal color, then **Apply lab settings**.
 2. Fill in the take: measured distance in metres (or tick **Diagnostic capture** if it

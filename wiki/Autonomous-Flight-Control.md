@@ -329,6 +329,27 @@ bytes, so the clock stretch stays as short as the Arduino core allows. The recei
 callback copies frames into an 8-slot ring and sets a sticky E-stop bit for any
 CRC-valid `E1` requesting ESTOP, so an E-stop is honored even if the ring overflows.
 
+### Read-only diagnostics (`E4` and `E5`)
+
+The Pi normally polls every 500 ms when the bridge is synchronized.
+It writes `E4` with version 2, zero padding and a CRC. The next read returns
+`E5` instead of `E3`. Both frames follow the same 24-byte rules as control
+and status. A diagnostic reply does not acknowledge a control command.
+
+| Bytes in `E5` | Meaning |
+| --- | --- |
+| 0–2 | `0xE5`, wire version 2, diagnostic revision 1 |
+| 3–5 | Build and output flags, controller state flags, IMU state |
+| 6–11 | Gyro Z, pitch and roll as signed 16-bit values in tenths of their respective units (degrees per second, degrees, degrees) |
+| 12–19 | Four signed 16-bit motor commands in channel order |
+| 20 | Arm hold in 10 ms units |
+| 21–22 | Uptime in seconds |
+| 23 | CRC-8 |
+
+See `DecodeE5` in `network/pibridge/motor_wire.go` for the flags and the
+unknown IMU sentinel. Dry-run firmware simulates motor commands. A reported
+command alone cannot establish motor rotation.
+
 ## Related pages
 
 - [[Vision and Models|Vision-and-Models]] for where the target vector comes from.

@@ -5,13 +5,38 @@
 [![Hugging Face Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-CaswellRyder%2Fd--shift--dtr--vision-yellow)](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
 
-Autonomous indoor blimp stack built for the ENGR-E399 capstone (*Defend the
-Republic*) at Indiana University. A Raspberry Pi Zero 2 W (`arm64`) runs real-time
-balloon and scoring-hoop perception, target geometry and mission state; a Seeed XIAO
-ESP32-S3 drives four bidirectional ESCs with BNO055 UART yaw-rate damping; a Go
-ground station relays authenticated UDP telemetry to a browser console with a live 3D
-target map; and a screwless CadQuery Split-Deck kit mounts every board and sensor
-under the envelope.
+Our ENGR-E399 team at Indiana University built D-SHIFT for *Defend the Republic*.
+The blimp uses a Raspberry Pi Zero 2 W to locate game balloons and scoring goals.
+A XIAO ESP32-S3 controls four fans. A Go ground station shows what the camera
+sees, where the blimp estimates the target is, and what the controller commands.
+
+**New to the project?** Start with the [first lab](docs/FIRST_LAB.md) on a laptop.
+You'll check the model files, run inference on generated images and see how a
+small change in buoyancy affects a simulated blimp. No airframe, camera, pairing
+key or training dataset is required.
+
+## Quick start
+
+Use Python 3.11 and [uv](https://docs.astral.sh/uv/). From a terminal, run
+
+```sh
+git clone https://github.com/CaswellRyder/D-SHIFT.git
+cd D-SHIFT
+python3 scripts/verify_current_models.py
+uv sync --locked --extra dev
+uv run --locked --extra dev python scripts/verify_current_models.py --smoke
+uv run --locked --extra dev pytest -q scripts/test_sim_blimp_plant.py
+```
+
+Expect 47 verified files, seven inference checks and 19 passing simulation
+tests on the semester version. The [first lab](docs/FIRST_LAB.md) explains
+what those results mean and includes an experiment you can change.
+
+For current work, start from `main`. To reproduce the December 2026 setup,
+use the [v2.1.0 release](https://github.com/CaswellRyder/D-SHIFT/releases/tag/v2.1.0)
+and its [changelog](CHANGELOG.md#v210---2026-12-14).
+The [system guide](DOCUMENTATION.md) covers hardware, calibration and the
+difference between software checks and field results.
 
 ![Split-Deck CAD mounting kit](mechanical/splitdeck-mount/mount-overview.png)
 
@@ -26,12 +51,13 @@ flowchart LR
 
 ## Semester performance progression (Sep-Dec 2026)
 
-Every figure below comes from hardware measurements on the actual Pi and XIAO boards,
-committed model reports, or reproducible closed-loop simulations.
+These figures come from earlier Pi and XIAO bench measurements, model reports
+and closed-loop simulations. The final flight outcome and the build used for
+that retest remain unconfirmed.
 
-| Metric | Start of semester (Oct 5, Pi Zero W) | Final build (Dec 6, Pi Zero 2 W) | Gain |
+| Metric | Start of semester (Oct 5, Pi Zero W) | Dec 6 build (Pi Zero 2 W) | Gain |
 | --- | ---: | ---: | ---: |
-| Single 64x64 crop CNN (Context-16K FP32) | 63.82 ms mean (85.77 ms INT8) | 1.62 ms med (1 thread, ARM64) | **~39x faster** |
+| Single 64x64 crop CNN (Context-16K FP32) | 63.82 ms mean (85.77 ms INT8) | 1.62 ms med (1 thread, ARM64) | **~39x faster (mean vs med)** |
 | Full-frame goal search (595 dev images) | 761.4 ms mean | 33.1 ms med / 45.6 ms p95 | **~23x faster (mean vs med)** |
 | Live vision loop rate | 1.31 FPS stateless / 2.85 FPS live | 20.02 FPS med (14.4 searches/s) | **7.0x live** |
 | Worst-case camera frame gap | ~650 ms (blocking search) | 68.7 ms (10-min live soak) | **9.5x smoother** |
@@ -101,22 +127,13 @@ the [GitHub Wiki](https://github.com/CaswellRyder/d-shift/wiki) (source in
 | --- | --- |
 | [Semester Evolution and Performance](https://github.com/CaswellRyder/d-shift/wiki/Semester-Evolution-and-Performance) | Full Sep-Dec chronology, hardware/model tables, soak telemetry, and rejected experiments |
 | [System Architecture](https://github.com/CaswellRyder/d-shift/wiki/System-Architecture) | End-to-end data flow, timing budgets, safety boundaries and failure modes |
-| [Vision and Models](https://github.com/CaswellRyder/d-shift/wiki/Vision-and-Models) | Proposals, distilled TFLite models (`v1.0.0`), tracker, search worker and lens geometry |
+| [Vision and Models](https://github.com/CaswellRyder/d-shift/wiki/Vision-and-Models) | Proposals, distilled TFLite models (`v1.0.0` and `v1.1.0`), tracker, search worker and lens geometry |
 | [Autonomous Flight Control](https://github.com/CaswellRyder/d-shift/wiki/Autonomous-Flight-Control) | Mission states, 4-fan 3D ESC mixing, BNO055 UART damping and I2C v2 protocol |
 | [Ground Station and 3D Console](https://github.com/CaswellRyder/d-shift/wiki/Ground-Station-and-3D-Console) | Go UDP v5 link, HMAC-SHA256 auth, browser console and live 3D spatial target map |
 | [Mechanical Split-Deck CAD](https://github.com/CaswellRyder/d-shift/wiki/Mechanical-SplitDeck-CAD) | Screwless CadQuery kit, orthographic views, mass ledger and PrusaSlicer checks |
 | [Bench Testing and Verification](https://github.com/CaswellRyder/d-shift/wiki/Bench-Testing-and-Verification) | Python, Go, JS, C++ and firmware test suites, 6-DOF simulator and hardware bench checks |
 
-## Quick start
-
-Use Python 3.11 and uv. From the repository root, install the locked desktop
-environment and verify both committed model releases (`v1.0.0` and `v1.1.0`):
-
-```sh
-uv sync --locked --extra dev
-python3 scripts/verify_current_models.py
-uv run --locked python scripts/verify_current_models.py --smoke
-```
+## Models and hardware
 
 The [model registry](models/README.md) lists both the `v1.1.0` flight-deployed pair
 and frozen `v1.0.0` weights (offboard teachers, cross-compiled ARMv6/ARM64 TFLite C
@@ -138,7 +155,7 @@ Requires Go 1.25+, Node.js 22, a C++ compiler and Arduino CLI with Arduino-ESP32
 uv run --locked --extra dev ruff check .
 uv run --locked --extra dev pytest -q
 (cd network && go test -race ./... && go vet ./...)
-node --test network/laptop/web/*.test.mjs
+node --test tests/frame-policy.test.cjs tests/goal-view.test.cjs network/laptop/web/*.test.mjs
 scripts/test_flight_driver.sh
 arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3 firmware/dtr_esp32_flight_driver
 ```

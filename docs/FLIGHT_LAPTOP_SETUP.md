@@ -14,12 +14,13 @@ Homebrew, or a repository checkout on the laptop.
    open. See Local Network below before the first flight on a new Mac.
 5. The browser opens **http://127.0.0.1:8782** after this station owns the
    listener and the HTTP endpoint answers.
-6. Pick **Yellow Goal** or **Orange Goal**. Select **Resume** if paused, close
-   D9, check **Enable controls**, then hold **Arm** (or **Space**) at neutral
-   for 2 s. **Autonomous** starts hands-free flight: the ESP32 launch climb,
-   right-blade search, capture, goal entry, blow-out, and the return to balloon
-   search. Space takes over manual control. Control-C in the station Terminal
-   stops this session.
+6. Review **Check**. On **Test**, **Take snapshot** requires a camera lab
+   that serves `/api/snapshot.jpg`. The December 10 kit lacks this endpoint.
+7. On **Fly**, confirm **Yellow goal** or **Orange goal**. Select **Resume**
+   if paused, close D9, turn on **Keyboard control**, then hold **Space** or
+   **Hold to arm and fly** at neutral for 2 s. **Autonomous** requests AUTO.
+   Space takes over manual control. Control-C in the station Terminal stops
+   this session.
 
 The live 3D map and the mission timeline on that page are
 `network/laptop/web/spatial.js`. `POST /api/launch` is still rejected. Start

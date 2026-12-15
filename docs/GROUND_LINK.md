@@ -11,6 +11,8 @@ Pi camera lab :8771
                                   HTTP 127.0.0.1:8782  operator console
         I2C v2 0x42    -->  XIAO ESP32-S3
         E3 status      <--  XIAO ESP32-S3
+        E4 request     -->  XIAO ESP32-S3
+        E5 diagnostics <--  XIAO ESP32-S3
 ```
 
 ## Go services
@@ -28,6 +30,12 @@ reads `E3`. Simulation `E2` frames (`source` `S`) are logged and are not
 written as motor commands. Build this binary for the Zero 2 W with
 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64`.
 
+When synchronized, the bridge normally polls diagnostics every 500 ms.
+An `E4` request selects a 24-byte `E5` reply for the next read. The reply
+includes the build profile, IMU readings and four signed output commands.
+It is separate from the `E3` acknowledgement. After three consecutive
+failures the bridge waits five seconds between diagnostic attempts.
+
 The laptop process is `network/cmd/laptop-link`, listening on
 `127.0.0.1:8782`. The flight-laptop kit and the development launcher are in
 [flight laptop setup](FLIGHT_LAPTOP_SETUP.md) and [Wi-Fi console](WIFI_CONSOLE.md).
@@ -40,8 +48,9 @@ manual command about 300 ms after the last fresh sample. The ESP32 failsafe is
 Mission intent (`SEARCH`, `TRACK`, `LOST`, `FAN_ON`, `ENTER`, `AVOID`) rides
 in the camera telemetry the bridge turns into vision `E2`. Pause, Resume,
 E-stop, and Autonomous are separate safety and mode messages. A UDP receipt
-means the Pi accepted the datagram. Motor state is the `esp_status` fields on
-`GET http://127.0.0.1:8782/api/state`, which still do not measure RPM.
+means the Pi accepted the datagram. The `esp_status` fields on
+`GET http://127.0.0.1:8782/api/state` report controller state. Neither the
+receipt nor the commanded outputs establish motor rotation.
 
 ## What stays off this path
 

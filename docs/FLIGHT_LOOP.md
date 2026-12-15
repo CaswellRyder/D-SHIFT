@@ -18,7 +18,7 @@ does not start `pi-link`.
 | Search worker | `src/dtr/search_worker.py` | Model load and asynchronous full-frame search |
 | Camera lab | `scripts/pi_flight_lab.py` | Camera or replay, loopback HTTP on port 8771 |
 | Camera transform | `scripts/pi_flight_loop.py` | 180 degree `hflip` and `vflip` before detection |
-| Motor bridge | `network/pibridge/` | 24-byte `E1` / `E2` / `E3` when `--motor-i2c-bus` is set |
+| Motor bridge | `network/pibridge/` | 24-byte `E1` / `E2` / `E3` and optional `E4` / `E5` diagnostics when `--motor-i2c-bus` is set |
 | Flight driver | `firmware/dtr_esp32_flight_driver/` | Arbiter, launch climb, search, fans |
 
 `encode_i2c` in `src/dtr/flight.py` is the older 20-byte `0xD7` packet. The
@@ -28,9 +28,9 @@ built in `network/pibridge`.
 ## What the mission emits
 
 Balloon labels in this loop are `green_balloon` and `purple_balloon`, matching
-`models/v1.0.0/balloon/`. Goal labels are the orange and yellow circle, square,
-and triangle classes. The operator picks Yellow or Orange on the console. That
-choice is `goal_color` on the mission.
+`models/v1.1.0/balloon/`. Goal labels are the orange and yellow circle, square
+and triangle classes. The Pi camera lab starts with `goal_color` set to
+`yellow`. The operator can change it on the console under **Fly**.
 
 Phases run balloon, then capture, then goal, then back to balloon.
 

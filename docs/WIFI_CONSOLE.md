@@ -10,17 +10,28 @@ has no command API. Fly from the laptop address.
 
 ## What the page does
 
-The header walkthrough matches `network/laptop/web/index.html`:
+**Check** shows the link, vision and controller status. Its **Next step**
+explains what needs attention. **Test** has link, IMU, motor and camera
+checks. **Fly** contains the controls and target map. **Captures** manages
+recordings.
 
-1. Pick **Yellow Goal** or **Orange Goal**. The buttons call the capture
-   config route with `goal_color` `yellow` or `orange`.
+On **Test**, **Take snapshot** fetches one JPEG. **Live view (2 fps)**
+refreshes that image. The laptop serves `/api/camera.jpg` by requesting
+`/camera.jpg` from the Pi portal, which reads `/api/snapshot.jpg` from the
+camera lab. This path is separate from telemetry and raw recording. The
+December 10 local kit lacks the camera lab endpoint, so the map can update
+even when no image is available.
+
+### Fly tab
+
+1. Check **Yellow goal** or **Orange goal**. The camera lab starts on yellow.
 2. **Resume** if the link is paused. With the ESP32 connected, close the D9
-   enable switch, enable controls, and hold **Arm** (Space or the deadman) for
-   2 s at neutral.
+   enable switch, turn on **Keyboard control** and hold **Space** or
+   **Hold to arm and fly** for 2 s at neutral.
 3. **Autonomous** sends `POST /api/mode` with `{"mode":"auto"}`. The ESP32
    enters AUTO when its gates pass. If that entry sees balloon phase and no
    fan request, it runs the 2.5 s launch climb once for the arming. Space or
-   **Manual** takes over at once.
+   **Take Over** requests manual control.
 
 `POST /api/launch` still returns `launch_unavailable`. Do not use it to start
 a flight.
@@ -28,8 +39,9 @@ a flight.
 `network/laptop/web/spatial.js` draws the live body-frame target map (3D, top,
 and side). The mission strip is Search, Track, Capture, Caught, Seek Goal,
 Score. The event list under the canvas is the capture and score timeline.
-The page counts a catch when telemetry phase goes from balloon to goal, and a
-score when it returns to balloon.
+The counters follow changes in mission phase. A transition to goal counts as
+a catch and the return to balloon counts as a score. Neither counter verifies
+a physical game result.
 
 Pause ramps motors toward neutral. It does not hold altitude. E-stop cuts
 outputs and latches until reset. Reconnecting, refreshing, or restarting the
@@ -95,8 +107,8 @@ subnet. If Wi-Fi is down at startup, the site stays down until a retry joins
 the hotspot. The launcher retries a dead console and the optional tunnel, with
 delay capped at 30 s. The UDP client reconnects when the Pi is reachable on
 the same lease. If the Wi-Fi address changes or disappears, the console exits
-so the supervisor can bind the next lease. Enable controls again after the
-link returns. A previous held command is not replayed.
+so the supervisor can bind the next lease. Turn **Keyboard control** back on
+after the link returns. A previous held command is not replayed.
 
 Each launcher run writes a new private session directory with logs and a fresh
 journal. A lock stops two launchers from sharing one runtime. If port 8782 is

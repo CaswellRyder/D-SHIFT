@@ -1,19 +1,18 @@
 # D-SHIFT
 
-D-SHIFT is the autonomous blimp software and hardware stack our team built for the
-ENGR-E399 capstone at Indiana University, flown in the Defend the Republic (DTR)
-indoor blimp game. The vehicle finds a green or purple game balloon, pulls it into a
-front funnel with a suction fan, carries it to the nearest goal of the team's
-assigned color (yellow or orange), blows it through, and then goes back to hunting.
+Our Indiana University ENGR-E399 team built D-SHIFT for *Defend the Republic*,
+an indoor blimp game. The blimp is designed to find a green or purple balloon,
+draw it into a funnel and release it through a goal of the assigned color.
 
-The repository holds every layer of that system: the onboard vision on a Raspberry Pi
-Zero 2 W, the flight firmware on a Seeed XIAO ESP32-S3, the authenticated Wi-Fi link
-and laptop console written in Go, and the 3D-printed mounting kit that holds the
-electronics under the envelope.
+**Start with the [first lab](https://github.com/CaswellRyder/D-SHIFT/blob/main/docs/FIRST_LAB.md).**
+On a laptop, you can verify the models and predict how far a simulated blimp
+will rise with its fans off. No hardware or private recordings are required.
 
-This wiki documents the final state of the code. Every pin number, timing constant
-and protocol byte quoted here was checked against the source files listed on each
-page. When the wiki and the source disagree, the source is correct.
+The [semester software](https://github.com/CaswellRyder/D-SHIFT/releases/tag/v2.1.0)
+includes the Raspberry Pi vision pipeline, XIAO ESP32-S3 firmware, Go ground
+station and printable mounting kit. The [system guide](https://github.com/CaswellRyder/D-SHIFT/blob/main/DOCUMENTATION.md)
+explains how that source differs from the December 10 kit. The final flight
+outcome and the build used for it remain unconfirmed.
 
 ![Split-Deck CAD mounting kit](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/mechanical/splitdeck-mount/mount-overview.png)
 
@@ -25,12 +24,12 @@ page. When the wiki and the source disagree, the source is correct.
 | Camera | 120 degree diagonal fisheye CSI camera, 1296x972 binned sensor mode, downscaled to 320x240 at 20 FPS, mounted upside down (180 degree rotation) | `scripts/pi_flight_lab.py`, `configs/camera_mount*.json` |
 | Detection | OpenCV HSV region proposals, then MobileNetV4-distilled TFLite crop classifiers (`v1.1.0` Context-16K FP32: balloon `66,000 B`, goal `68,064 B`; `v1.0.0` preserved) | `models/v1.1.0/`, [HF Models](https://huggingface.co/CaswellRyder/d-shift-models) |
 | Flight controller | Seeed XIAO ESP32-S3, Arduino-ESP32 3.3.12, I2C slave at `0x42` | `firmware/dtr_esp32_flight_driver/` |
-| Pi to ESP32 link | I2C v2: 24-byte `E1`/`E2`/`E3` frames, CRC-8 (poly `0x07`), 100 kHz | `dtr_flight_protocol.h`, `network/pibridge/motor_wire.go` |
+| Pi to ESP32 link | I2C v2 with 24-byte `E1`/`E2`/`E3` frames plus `E4`/`E5` diagnostics, CRC-8 (poly `0x07`), 100 kHz | `dtr_flight_protocol.h`, `network/pibridge/motor_wire.go` |
 | IMU | Adafruit BNO055 over UART (`D6`/`D7`, 115200 8N1, `PS1` tied to 3V), IMUPLUS mode, gyro yaw damping | `dtr_bno055.h` |
-| Propulsion | 4 fans on the centerline: lift, tail yaw, mid-aft forward, front capture. 3D (bidirectional) ESCs at 50 Hz, `1500 us` neutral, `+/-150 us` cap | `dtr_actuator_hal.h`, `dtr_config.h` |
+| Propulsion | Four centerline fans for lift, yaw, forward thrust and capture. 3D (bidirectional) ESCs at 50 Hz, `1500 us` neutral, `1000..2000 us` range | `dtr_actuator_hal.h`, `dtr_config.h` |
 | Optional range sensor | Elegoo HC-SR04 on the Pi (`GPIO23` trigger, `GPIO24` echo through a 1 k / 2 k divider) | `src/dtr/ultrasonic.py` |
 | Ground link | Go `pi-link` (Pi) and `laptop-link` (Mac), UDP protocol v5 on port `47110`, HMAC-SHA256 | `network/` |
-| Operator console | Browser console at `http://127.0.0.1:8782` with a live 3D target map and mission timeline | `network/laptop/web/` |
+| Operator console | Browser console at `http://127.0.0.1:8782` with Check, Test, Fly and Captures tabs, camera preview and a 3D target map | `network/laptop/web/` |
 | Mechanical | Screwless Split-Deck under-deck mounting kit, generated in CadQuery, sliced in PrusaSlicer 2.9.7 | `mechanical/splitdeck-mount/` |
 | License | Apache-2.0 | `LICENSE` |
 

@@ -112,6 +112,18 @@ holding:
    `scripts/calibrate_lens.py` (or omit `--lens-calibration` to fall back to the
    nominal equidistant lens estimate).
 
+### December installation differences
+
+The semester source starts the camera lab on yellow. **Test** can request
+`/api/snapshot.jpg` through the Pi portal. The December 10 local kit also
+starts on yellow, but its camera lab lacks that route. Working telemetry
+alone cannot confirm that preview is available.
+
+The team's field installation used a private lens profile and estimated
+camera offset. The public `configs/camera_mount.json` is a zero-offset
+template. Measure your own camera position and follow the
+[lens calibration guide](https://github.com/CaswellRyder/D-SHIFT/blob/main/docs/LENS_CALIBRATION.md).
+
 ## XIAO ESP32-S3 firmware
 
 **Remove props and disconnect ESC power before every upload.**
@@ -151,7 +163,7 @@ arduino-cli upload -p /dev/cu.usbmodemXXXX --fqbn esp32:esp32:XIAO_ESP32S3 \
 | --- | --- | --- |
 | `DTR_BENCH_DRY_RUN` | `0` | `1` computes outputs but never writes ESC PWM |
 | `DTR_AIRFRAME_4FAN` | `1` | Four centerline fans (lift, yaw, forward, capture) |
-| `DTR_ESC_3D_MODE` | `1` | Bidirectional ESCs at `1500 +/- 150 us`; `0` for one-way `1000..1250 us` |
+| `DTR_ESC_3D_MODE` | `1` | Both profiles span `1000..2000 us`. Bidirectional mode uses `1500 us` neutral. One-way mode (`0`) idles at `1000 us`. |
 | `DTR_IMU_ENABLED` | `1` | Use the BNO055 for yaw damping |
 | `DTR_IMU_UART` | `1` | BNO055 over UART on `D6`/`D7`; `0` uses I2C on `Wire1` (`D2`/`D10`) |
 
@@ -213,14 +225,14 @@ Run this before every flight session:
 - [ ] ESP32 badge shows connected, `PHYSICAL_ENABLE` follows the D9 switch.
 - [ ] **Bus errors** stays at zero for a few minutes (clock-stretch check).
 - [ ] BNO055 reports `imu=ok`; `gz` goes positive on a right turn by hand.
-- [ ] Correct goal color selected (Yellow Goal or Orange Goal).
+- [ ] Correct goal color selected (Yellow goal or Orange goal).
 - [ ] Resume, arm (2 s hold), check each axis sign, release to neutral.
 - [ ] Test every cut: D9, Pause, E-stop and Reset E-stop, Disarm.
 - [ ] Props on. Battery trimmed so the suspended vehicle hangs level.
 
 ## Competition day
 
-The Defend the Republic rules we flew under shaped the operating procedure:
+Our team used these assumptions for Defend the Republic. Check the rules for your own class.
 
 - **Launch and return.** The blimp starts from and returns to its own launch area.
   There is no landing step in the autonomous loop.
@@ -229,7 +241,7 @@ The Defend the Republic rules we flew under shaped the operating procedure:
   operator's job during autonomy is to watch the mission banner and the Caught and
   Scored counters, and to be ready on **Space**, **Pause** and **E-stop**.
 - **The goal color flips at halftime** when teams swap ends. Change it on the console
-  with the **Yellow Goal / Orange Goal** switch during the break. Nothing else needs
+  with the **Yellow goal / Orange goal** switch during the break. Nothing else needs
   to change.
 - **After a score**, the mission resets itself and starts hunting again. If a human
   repositions the vehicle, use Pause, move it, then Resume and Autonomous again (the
@@ -241,7 +253,8 @@ Per-round sequence:
 
 1. Pi on, laptop on `DTR-Drone-Bench`, console connected.
 2. Pick the goal color.
-3. Resume, close D9, Enable controls, hold Arm for 2 s.
+3. On **Fly**, resume, close D9 and turn on **Keyboard control**. Hold
+   **Space** or **Hold to arm and fly** at neutral for 2 s.
 4. Click **Autonomous**. Watch for the 2.5 s launch climb, then the search pattern.
 5. On any trouble: **Space** to take over, **Esc** to pause, **E-stop** to cut.
 6. End of round: Pause, Disarm, open D9, battery off.

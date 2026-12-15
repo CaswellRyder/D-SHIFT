@@ -146,13 +146,13 @@ so the mission falls back to camera-only capture confirmation.
 
 | Build flag | Neutral | Range | Reverse |
 | --- | --- | --- | --- |
-| `DTR_ESC_3D_MODE=1` (default) | `1500 us` | `1500 +/- 150 us` = `1350..1650 us` (`PWM_3D_HALF_SPAN_US`) | Yes |
-| `DTR_ESC_3D_MODE=0` | `1000 us` | `1000..1250 us` (`PWM_MAX_US`) | No; negative commands clamp to 0 |
+| `DTR_ESC_3D_MODE=1` (default) | `1500 us` | `1500 +/- 500 us` = `1000..2000 us` (`PWM_3D_HALF_SPAN_US`) | Yes |
+| `DTR_ESC_3D_MODE=0` | `1000 us` | `1000..2000 us` (`PWM_MAX_US`) | No. Negative commands clamp to 0 |
 
-The pulse width for a signed milli-throttle `m` in `[-1000, 1000]` is
-`1500 + m * 150 / 1000` microseconds in 3D mode. The `+/-150 us` cap (about 30% of
-full scale) was chosen for printed 3-blade props on 18000 KV motors and should only be
-raised after tethered thrust tests.
+For a conditioned command `m` in `[-1000, 1000]` the 3D mapping is
+`1500 + m * 500 / 1000` microseconds, with integer division. The range
+describes the firmware mapping. The mixer, throttle limits and conditioning
+determine the command. The controller does not measure thrust.
 
 **Conditioning applied before PWM** (`dtr_actuator_hal.h`):
 

@@ -1,7 +1,8 @@
 # Bench Testing and Verification
 
-Nothing in this project was flown before it passed on the bench. The checks fall into
-four layers, from fastest to slowest:
+Begin with the [first lab](https://github.com/CaswellRyder/D-SHIFT/blob/main/docs/FIRST_LAB.md)
+on a laptop. Each layer answers a different question. Passing software tests
+does not establish a physical flight result.
 
 1. **Host tests** that run on any laptop with no hardware (Python, Go, firmware, web).
 2. **Closed-loop simulation** that runs the real firmware against a modeled blimp and
@@ -9,9 +10,9 @@ four layers, from fastest to slowest:
 3. **Hardware bench checks** on the real Pi and XIAO with props off.
 4. **Tethered flight checkout**, one capability at a time.
 
-All tracked layer 1 host suites run in CI (`.github/workflows/ci.yml`) on every push
-(local-only tests that require external datasets, the isolated YOLO detector venv, or
-local Pi SD-kit builds skip automatically in clean checkouts).
+The [checks workflow](https://github.com/CaswellRyder/D-SHIFT/blob/main/.github/workflows/ci.yml)
+runs on pushes to `main` and pull requests. Tests requiring optional detector
+dependencies or private Pi kit files can skip in a clean checkout.
 
 ## Host test suites
 
@@ -23,7 +24,7 @@ make test    # ruff check, then pytest -q
 make smoke   # verify_current_models.py --smoke
 ```
 
-Python must be `>=3.11,<3.13`. The dev extras pin `ruff 0.11.2` and `pytest 8.3.5`.
+Python must be `>=3.11,<3.13`. The dev extra installs the locked versions of Ruff and pytest.
 `pytest` collects `tests/`, `scripts/test_ultrasonic_capture.py`,
 `scripts/test_sim_blimp_plant.py`, and `lab_kit/Laptop/tests/`. CI also runs
 `python3 scripts/verify_current_models.py` to check all committed model bytes
@@ -47,7 +48,7 @@ go vet ./...
 ```
 
 Go 1.25.0. The suites cover packet encoding, HMAC and replay rules, the handshake,
-the AUTO consent lease, the loopback API checks, and the `E1`/`E2`/`E3` wire format
+the AUTO consent lease, the loopback API checks, and the `E1` through `E5` wire formats
 in `pibridge/motor_wire.go`. CI also cross-builds `pi-link` for the Pi with
 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64`.
 
@@ -84,7 +85,7 @@ CI installs Arduino-ESP32 `3.3.12` and builds both the flight and dry-run images
 ### Console
 
 ```sh
-node --test network/laptop/web/*.test.mjs
+node --test tests/frame-policy.test.cjs tests/goal-view.test.cjs network/laptop/web/*.test.mjs
 ```
 
 Covers the mode button logic in `mode.js` (when Autonomous is allowed, takeover
@@ -103,7 +104,9 @@ cd network
 go test -race -tags paired_sim ./pibridge -run '^TestPairedPiXIAO$'
 ```
 
-Other tests under the same tag: `TestPairedPiXIAO4Fan`, `TestPairedPiXIAO4Fan1D`,
+`TestPairedDiagnostics` under the same tag exercises both `E5` and older
+firmware without diagnostics. Other cases include `TestPairedPiXIAO4Fan`,
+`TestPairedPiXIAO4Fan1D`,
 `TestPairedAutoLaunchD9Cutoff`, `TestPairedPiXIAOCameraDynamics` and
 `TestPairedTriangleAutoFeedback`. They need a race-enabled Go toolchain, cgo and a
 C++17 host compiler.
@@ -186,8 +189,9 @@ step 7.
    `esp_status.mode = pause`. Run the clock-stretch check here. Then `verbose on` for
    60 s with D9 still open: `imu=ok` should stay steady, `gz` should sit near zero at
    rest and go positive when you turn the nose right.
-3. **Arm.** Close D9 (`enable=1`), click **Resume**, check **Enable controls**, hold
-   **Arm** (or **Space**) at neutral for 2 s, and confirm `armed=1`.
+3. **Arm.** Close D9 (`enable=1`). On **Fly**, select **Resume** and turn on
+   **Keyboard control**. Hold **Space** or **Hold to arm and fly** at neutral
+   for 2 s and confirm `armed=1`.
 4. **Axis signs.** Confirm each signed motor value, then release and watch all four
    ramp to 0:
 
@@ -201,15 +205,15 @@ step 7.
 5. **Every cut.** Open D9, Pause, E-stop, then kill `pi-link` (failsafe in about
    250 ms). Restart `pi-link` and confirm `cycle=1` until D9 is opened and closed.
 6. **AUTO in dry run.** Point the camera at a target, request Autonomous, and check
-   `owner=vision`, `airframe=4fan` and the yaw sign. Take over with any manual key.
+   `owner=vision`, `airframe=4fan` and the yaw sign. Take over with **Space** or **Take Over**.
 7. **Flight build.** Reflash with `DTR_BENCH_DRY_RUN=0`, props off and ESC batteries
    disconnected. Connect the ESC batteries, repeat steps 3 to 5, and confirm the ESCs
    arm cleanly at `1500 us` (3D build) or `1000 us` (1D build).
 
 ## Flight progression
 
-We added capability in this order, and only moved on once the previous stage was
-boring:
+This sequence describes the intended test plan. The final retest result and
+build remain unconfirmed.
 
 1. Tethered manual flight: signs, trim, takeover and every cut.
 2. AUTO `SEARCH` only: check the scan direction, step timing and altitude sweep.
